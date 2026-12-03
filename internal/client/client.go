@@ -105,10 +105,11 @@ type session struct {
 	remoteRoot     string
 	remotePlatform string
 
-	connMu  sync.Mutex
-	conns   []*rconn
-	seq     atomic.Uint64
-	workers []*workerDial // speculative and selected worker handshakes.
+	connMu    sync.Mutex
+	conns     []*rconn
+	seq       atomic.Uint64
+	workers   []*workerDial // speculative and selected worker handshakes.
+	wantConns int
 
 	errMu    sync.Mutex
 	errs     []string
@@ -614,14 +615,21 @@ func (s *session) stopWarmWorkers() {
 // select warmed connections and fill any remaining slots.
 // Workers join as their handshakes finish, so transfers never wait on them.
 func (s *session) spawnWorkers(ctx context.Context, wg *sync.WaitGroup, p *plan) {
-	// Delta files mostly send copy instructions, so they count as files,
-	// not bytes.
+	// Full transfers count at full size. Large deltas (>= minSteal) also
+	// contribute bytes so connections are ready if reuse is low and a delta
+	// falls back to parallel range writes, or when several large deltas run.
 	var bytes int64
 	for _, f := range p.transfers {
 		bytes += f.e.Size
 	}
+	for _, f := range p.sigs {
+		if f.e.Size >= minSteal {
+			bytes += f.e.Size / 2
+		}
+	}
 	files := len(p.transfers) + len(p.sigs)
 	want := s.workerCount(bytes, files, len(p.sigs))
+	s.wantConns = want
 	_, info := s.dialer.ChannelWindow()
 	s.debugf("connections: %d, hello RTT=%s, %s", want, s.rtt.Round(time.Microsecond), info)
 	for i := 1; i < want; i++ {
@@ -783,7 +791,7 @@ func (s *session) plan(ctx context.Context, ctrl *rconn, lres *scan.Result, remo
 	var hashCands []*scan.Entry
 
 	transfer := func(e scan.Entry, r *scan.Entry) {
-		if r != nil && e.Size >= opt.DeltaMin && r.Size > 0 && r.Kind == scan.KindFile {
+		if r != nil && e.Size >= opt.DeltaMin && r.Size > 0 && r.Kind == scan.KindFile && !skipDelta(e, r) {
 			p.sigs = append(p.sigs, s.newTask(e, false))
 		} else {
 			p.transfers = append(p.transfers, s.newTask(e, r == nil))
@@ -825,7 +833,7 @@ func (s *session) plan(ctx context.Context, ctrl *rconn, lres *scan.Result, remo
 				if r.Mode != l.Mode {
 					p.metas = append(p.metas, metaUpdate{l.Path, l.Kind, l.Mode, l.Mtime})
 				}
-			case r.Size == l.Size && (l.Size < opt.DeltaMin || opt.Checksum):
+			case r.Size == l.Size && (l.Size < opt.DeltaMin || opt.Checksum || skipDelta(*l, r)):
 				hashCands = append(hashCands, l)
 			default:
 				transfer(*l, r)
@@ -929,6 +937,41 @@ func parentOf(rel string) string {
 		return rel[:i]
 	}
 	return ""
+}
+
+// skipDelta reports whether CDC delta sync is unlikely to pay off for local
+// against remote, so the file should be transferred via parallel range writes
+// (or hash-checked first when sizes match).
+func skipDelta(local scan.Entry, remote *scan.Entry) bool {
+	if local.Size >= minSteal && remote.Size < local.Size/4 {
+		return true
+	}
+	base := path.Base(local.Path)
+	if base == "multi-pack-index" || strings.HasPrefix(base, "multi-pack-index.") {
+		return true
+	}
+	ext := strings.ToLower(path.Ext(base))
+	if ext == "" {
+		return false
+	}
+	if strings.Contains("/"+local.Path, "/objects/pack/") {
+		switch ext {
+		case ".pack", ".idx", ".rev", ".bitmap", ".mtimes":
+			return true
+		}
+	}
+	switch ext {
+	case ".pack",
+		".gz", ".tgz", ".bz2", ".tbz2", ".xz", ".txz", ".zst", ".tzst", ".lz4", ".lzma", ".br",
+		".zip", ".jar", ".war", ".ear", ".whl", ".7z", ".rar",
+		".deb", ".rpm", ".dmg", ".apk", ".ipa",
+		".png", ".jpg", ".jpeg", ".webp", ".avif", ".heic", ".gif",
+		".mp4", ".m4v", ".mkv", ".mov", ".webm", ".avi",
+		".mp3", ".m4a", ".aac", ".ogg", ".opus", ".flac",
+		".woff", ".woff2":
+		return true
+	}
+	return false
 }
 
 // compareHashes hashes candidates on both sides in parallel and reports

@@ -911,6 +911,23 @@ func (rc *rconn) sendDelta(f *fileTask, sig *signature) error {
 		return f.finishProgress(rc.sendMeta([]metaUpdate{{path: f.e.Path, kind: scan.KindFile, mode: f.e.Mode, mtime: f.e.Mtime}}))
 	}
 
+	var literal, matched int64
+	for _, op := range ops {
+		if op.copy {
+			matched += op.n
+		} else {
+			literal += op.n
+		}
+	}
+	if shouldFallbackToRange(f, size, matched, max(len(s.liveConns()), s.wantConns)) {
+		s.logf("delta reuse low for %s (%.0f%%), sending in parallel", f.e.Path, 100*float64(matched)/float64(max(size, 1)))
+		f.isNew = false
+		f.progress.Store(0)
+		f.state.Store(fileSending)
+		s.sched.push(nil, s.fullJobs(f), nil, s.fullPending(f))
+		return nil
+	}
+
 	f.state.Store(fileSending)
 	rc.enc.Reset()
 	rc.enc.Uvarint(f.id)
@@ -919,7 +936,6 @@ func (rc *rconn) sendDelta(f *fileTask, sig *signature) error {
 	if err := rc.send(proto.TDeltaBegin, rc.enc.B); err != nil {
 		return err
 	}
-	var literal, matched int64
 	for _, op := range ops {
 		if op.copy {
 			rc.enc.Reset()
@@ -928,7 +944,6 @@ func (rc *rconn) sendDelta(f *fileTask, sig *signature) error {
 			if err := rc.send(proto.TDeltaCopy, rc.enc.B); err != nil {
 				return err
 			}
-			matched += op.n
 			f.progress.Add(op.n)
 			continue
 		}
@@ -943,7 +958,6 @@ func (rc *rconn) sendDelta(f *fileTask, sig *signature) error {
 			done += k
 			f.progress.Add(k)
 		}
-		literal += op.n
 	}
 	sum := whole.Sum128()
 	rc.enc.Reset()
@@ -959,6 +973,10 @@ func (rc *rconn) sendDelta(f *fileTask, sig *signature) error {
 	s.st.bytesDone.Add(f.e.Size)
 	s.st.filesDone.Add(1)
 	return f.finishProgress(nil)
+}
+
+func shouldFallbackToRange(f *fileTask, size, matched int64, conns int) bool {
+	return conns > 1 && size == f.e.Size && size >= minSteal && matched < size/4
 }
 
 type metaUpdate struct {

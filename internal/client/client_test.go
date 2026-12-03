@@ -185,3 +185,173 @@ func assertSameTree(t *testing.T, src, dst string) {
 		}
 	}
 }
+
+func TestSkipDelta(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		path         string
+		local, remote int64
+		want         bool
+	}{
+		{"git-midx", ".git/objects/pack/multi-pack-index", 10 << 20, 10 << 20, true},
+		{"bare-midx", "objects/pack/multi-pack-index", 10 << 20, 10 << 20, true},
+		{"git-midx-bitmap", ".git/objects/pack/multi-pack-index.bitmap", 10 << 20, 10 << 20, true},
+		{"git-pack", ".git/objects/pack/pack-abc.pack", 10 << 20, 10 << 20, true},
+		{"git-idx", ".git/objects/pack/pack-abc.idx", 10 << 20, 10 << 20, true},
+		{"git-rev", ".git/objects/pack/pack-abc.rev", 10 << 20, 10 << 20, true},
+		{"non-git-idx", "app/data.idx", 10 << 20, 10 << 20, false},
+		{"gzip", "backups/archive.tar.gz", 10 << 20, 10 << 20, true},
+		{"zip-upper", "dist/Bundle.ZIP", 10 << 20, 10 << 20, true},
+		{"zstd", "cache/data.zst", 10 << 20, 10 << 20, true},
+		{"mp4", "media/clip.mp4", 10 << 20, 10 << 20, true},
+		{"plain-bin", "data/model.bin", 10 << 20, 10 << 20, false},
+		{"source-file", "src/main.go", 10 << 20, 10 << 20, false},
+		{"huge-growth", "data/model.bin", 16 << 20, 1 << 20, true},
+		{"moderate-growth", "data/model.bin", 16 << 20, 8 << 20, false},
+		{"small-growth", "data/small.bin", 2 << 20, 100 << 10, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := scan.Entry{Path: tc.path, Kind: scan.KindFile, Size: tc.local}
+			remote := &scan.Entry{Path: tc.path, Kind: scan.KindFile, Size: tc.remote}
+			if got := skipDelta(local, remote); got != tc.want {
+				t.Fatalf("skipDelta(%s, %d -> %d) = %v, want %v", tc.path, tc.remote, tc.local, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestShouldFallbackToRange(t *testing.T) {
+	f := &fileTask{e: scan.Entry{Size: 12 << 20}}
+	for _, tc := range []struct {
+		name    string
+		size    int64
+		matched int64
+		conns   int
+		want    bool
+	}{
+		{"low-reuse-parallel", 12 << 20, 1 << 20, 4, true},
+		{"zero-reuse-parallel", 12 << 20, 0, 2, true},
+		{"single-conn", 12 << 20, 0, 1, false},
+		{"enough-reuse", 12 << 20, 3 << 20, 4, false},
+		{"size-changed", 10 << 20, 0, 4, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := shouldFallbackToRange(f, tc.size, tc.matched, tc.conns); got != tc.want {
+				t.Fatalf("shouldFallbackToRange = %v, want %v", got, tc.want)
+			}
+		})
+	}
+	small := &fileTask{e: scan.Entry{Size: 2 << 20}}
+	if shouldFallbackToRange(small, 2<<20, 0, 4) {
+		t.Fatal("should not fall back below minSteal")
+	}
+}
+
+func pseudoRandomBytes(n int, seed uint64) []byte {
+	b := make([]byte, n)
+	x := seed
+	for i := range b {
+		x ^= x << 13
+		x ^= x >> 7
+		x ^= x << 17
+		b[i] = byte(x)
+	}
+	return b
+}
+
+func TestLargeBinarySkipDeltaAndFallback(t *testing.T) {
+	src, dst := t.TempDir(), t.TempDir()
+	write := func(rel string, data []byte) {
+		t.Helper()
+		abs := filepath.Join(src, rel)
+		if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(abs, data, 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	midxPath := ".git/objects/pack/multi-pack-index"
+	midx1 := pseudoRandomBytes(12<<20, 1)
+	blob1 := pseudoRandomBytes(12<<20, 2)
+	write(midxPath, midx1)
+	write("blob.bin", blob1)
+
+	var progress Progress
+	opt := Options{
+		Src:        src,
+		Dst:        transport.Endpoint{Path: dst},
+		Conns:      4,
+		Compress:   0,
+		Delete:     true,
+		DeltaMin:   128 << 10,
+		Rich:       true,
+		OnProgress: func(p Progress) { progress = p },
+		Log:        io.Discard,
+	}
+	run := func() *Summary {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		sum, err := Run(ctx, opt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if sum.ErrorCount != 0 {
+			t.Fatalf("remote errors: %v", sum.Errors)
+		}
+		if progress.Phase != "Finishing" || progress.FilesDone != progress.FilesTotal ||
+			progress.BytesDone != sum.Bytes || progress.BytesTotal != sum.Bytes || progress.Failed != 0 {
+			t.Fatalf("incomplete progress: %+v, summary: %+v", progress, sum)
+		}
+		assertSameTree(t, src, dst)
+		return sum
+	}
+
+	// Initial sync.
+	run()
+
+	// Touching multi-pack-index with identical content should hash-match (metaOnly, 0 literal).
+	future := time.Now().Add(5 * time.Second)
+	if err := os.Chtimes(filepath.Join(src, midxPath), future, future); err != nil {
+		t.Fatal(err)
+	}
+	if sum := run(); sum.MetaOnly != 1 || sum.Transferred != 0 || sum.Literal != 0 {
+		t.Fatalf("touched multi-pack-index: got %+v", sum)
+	}
+
+	// Rewriting multi-pack-index skips delta and uses parallel connections.
+	midx2 := pseudoRandomBytes(13<<20, 3)
+	write(midxPath, midx2)
+	if sum := run(); sum.Conns < 2 || sum.Matched != 0 || sum.Literal != int64(len(midx2)) || sum.Transferred != 1 {
+		t.Fatalf("rewritten multi-pack-index: got %+v", sum)
+	}
+
+	// Completely rewriting a non-blacklisted large binary file of the same size
+	// enters delta, detects low reuse, and falls back to parallel range writes.
+	blob2 := pseudoRandomBytes(12<<20, 4)
+	write("blob.bin", blob2)
+	if err := os.Chtimes(filepath.Join(src, "blob.bin"), future.Add(5*time.Second), future.Add(5*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if sum := run(); sum.Conns < 2 || sum.Matched != 0 || sum.Literal != int64(len(blob2)) || sum.Transferred != 1 {
+		t.Fatalf("low-reuse delta fallback: got %+v", sum)
+	}
+
+	// A small edit to blob.bin should still reuse most of the file via delta.
+	fh, err := os.OpenFile(filepath.Join(src, "blob.bin"), os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fh.WriteAt([]byte("small edit"), 6<<20); err != nil {
+		_ = fh.Close()
+		t.Fatal(err)
+	}
+	if err := fh.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if sum := run(); sum.Matched < 10<<20 || sum.Literal > 1<<20 || sum.Transferred != 1 {
+		t.Fatalf("high-reuse delta: got %+v", sum)
+	}
+}
