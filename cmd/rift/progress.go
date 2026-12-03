@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -11,7 +12,6 @@ import (
 
 	"github.com/shxntanu/rift/internal/client"
 
-	"charm.land/bubbles/v2/progress"
 	tea "charm.land/bubbletea/v2"
 	"charm.land/lipgloss/v2"
 	"github.com/charmbracelet/colorprofile"
@@ -62,16 +62,26 @@ type progressDoneMsg struct{}
 type progressModel struct {
 	progress      client.Progress
 	width, height int
-	bar           progress.Model
 	quitting      bool
 }
 
 func newProgressModel() progressModel {
-	return progressModel{width: 80, height: 24,
-		progress: client.Progress{Phase: "Starting sync"},
-		bar:      progress.New(progress.WithColors(lipgloss.Color("#ff7821")), progress.WithoutPercentage()),
-	}
+	return progressModel{width: 80, height: 24, progress: client.Progress{Phase: "Starting sync"}}
 }
+
+var (
+	accent    = lipgloss.Color("#ff7821")
+	bold      = lipgloss.NewStyle().Bold(true)
+	faint     = lipgloss.NewStyle().Faint(true)
+	track     = lipgloss.NewStyle().Foreground(lipgloss.Color("#444444"))
+	stateFill = map[string]lipgloss.Style{
+		"sending":  lipgloss.NewStyle().Foreground(accent),
+		"checking": lipgloss.NewStyle().Foreground(lipgloss.Color("#d7af5f")),
+		"done":     lipgloss.NewStyle().Foreground(lipgloss.Color("#5faf5f")),
+		"failed":   lipgloss.NewStyle().Foreground(lipgloss.Color("#d75f5f")),
+		"queued":   lipgloss.NewStyle().Foreground(lipgloss.Color("#808080")),
+	}
+)
 
 func (m progressModel) Init() tea.Cmd { return nil }
 
@@ -92,7 +102,7 @@ func (m progressModel) View() tea.View {
 	if m.quitting {
 		return tea.NewView("")
 	}
-	return tea.NewView(strings.Join(richLines(m.progress, m.width, m.height, m.bar), "\n"))
+	return tea.NewView(strings.Join(richLines(m.progress, m.width, m.height), "\n"))
 }
 
 func progressPercent(done, total int64, complete bool) float64 {
@@ -105,47 +115,83 @@ func progressPercent(done, total int64, complete bool) float64 {
 	return max(0, min(100, 100*float64(done)/float64(total)))
 }
 
-func richLines(p client.Progress, width, height int, bar progress.Model) []string {
+// renderBar draws a solid bar; the unfilled track stays visible without color.
+func renderBar(pct float64, width int, fill lipgloss.Style) string {
+	filled := int(math.Round(pct / 100 * float64(width)))
+	return fill.Render(strings.Repeat("━", filled)) + track.Render(strings.Repeat("─", width-filled))
+}
+
+func shortDuration(d time.Duration) string {
+	d = d.Round(time.Second)
+	if h := d / time.Hour; h > 0 {
+		return fmt.Sprintf("%dh%02dm", h, d%time.Hour/time.Minute)
+	}
+	if m := d / time.Minute; m > 0 {
+		return fmt.Sprintf("%dm%02ds", m, d%time.Minute/time.Second)
+	}
+	return fmt.Sprintf("%ds", d/time.Second)
+}
+
+// fitPath keeps the end of a path, where the file name is, when it is too wide.
+func fitPath(path string, width int) string {
+	// Escape terminal controls while preserving Unicode file names.
+	name := strconv.Quote(path)
+	name = name[1 : len(name)-1]
+	if over := ansi.StringWidth(name) - width; over > 0 {
+		return ansi.TruncateLeft(name, over+1, "…")
+	}
+	return name
+}
+
+func richLines(p client.Progress, width, height int) []string {
 	width = max(1, width-1) // Leave the last column unused to avoid wrapping.
 	pct := progressPercent(p.BytesDone, p.BytesTotal,
 		p.FilesDone == p.FilesTotal && (p.Phase == "Transferring" || p.Phase == "Finishing"))
-	elapsed := p.Elapsed.Truncate(time.Second)
-	bar.SetWidth(min(32, max(4, width/3)))
-	lines := []string{
-		lipgloss.NewStyle().Bold(true).Render(fmt.Sprintf("rift · %s · %s elapsed", p.Phase, elapsed)),
-		fmt.Sprintf("Total %s %5.1f%%  %s / %s", bar.ViewAs(pct/100), pct,
-			client.HumanBytes(p.BytesDone), client.HumanBytes(p.BytesTotal)),
-		fmt.Sprintf("Files %d/%d | %s/s | wire %s | %d conns", p.FilesDone, p.FilesTotal,
-			client.HumanBytes(int64(p.Rate)), client.HumanBytes(p.WireOut), p.Conns),
-	}
-	if p.Failed > 0 {
-		lines[2] += fmt.Sprintf(" | %d failed", p.Failed)
+	sep := faint.Render(" · ")
+
+	header := bold.Foreground(accent).Render("rift") + "  " + bold.Render(p.Phase) +
+		faint.Render("  "+shortDuration(p.Elapsed)+" elapsed")
+	total := renderBar(pct, min(40, max(4, width-30)), stateFill["sending"]) +
+		bold.Render(fmt.Sprintf(" %5.1f%%", pct)) +
+		fmt.Sprintf("  %s / %s", client.HumanBytes(p.BytesDone), client.HumanBytes(p.BytesTotal))
+	stats := []string{
+		fmt.Sprintf("%d/%d files", p.FilesDone, p.FilesTotal),
+		client.HumanBytes(int64(p.Rate)) + "/s",
 	}
 	if p.BytesTotal > p.BytesDone && p.Rate > 0 {
-		eta := time.Duration(float64(p.BytesTotal-p.BytesDone)/p.Rate) * time.Second
-		lines[2] += " | ETA " + eta.String()
+		eta := time.Duration(float64(p.BytesTotal-p.BytesDone) / p.Rate * float64(time.Second))
+		stats = append(stats, "ETA "+shortDuration(eta))
 	}
-	rows := max(0, height-5)
-	bar.SetWidth(10)
+	if p.Failed > 0 {
+		stats = append(stats, stateFill["failed"].Render(fmt.Sprintf("%d failed", p.Failed)))
+	}
+	stats = append(stats, faint.Render(client.HumanBytes(p.WireOut)+" on wire"),
+		faint.Render(fmt.Sprintf("%d conns", p.Conns)))
+	lines := []string{header, total, strings.Join(stats, sep), ""}
+
+	rows := max(0, height-len(lines)-2)
 	for _, f := range p.Files[:min(rows, len(p.Files))] {
 		pct := progressPercent(f.BytesDone, f.Total, f.State == "done")
-		// Escape terminal controls while preserving Unicode file names.
-		name := strconv.Quote(f.Path)
-		name = name[1 : len(name)-1]
-		fileBar := bar.ViewAs(pct / 100)
-		if width < 60 {
-			fileBar = ""
+		style, ok := stateFill[f.State]
+		if !ok {
+			style = faint
 		}
-		tail := fmt.Sprintf(" %s %5.1f%% %-8s", fileBar, pct, f.State)
-		if width >= 100 {
-			tail += fmt.Sprintf(" %s / %s", client.HumanBytes(f.BytesDone), client.HumanBytes(f.Total))
+		row := style.Render(fmt.Sprintf("  %-8s", f.State))
+		if width >= 60 {
+			row += " " + renderBar(pct, 12, style)
 		}
-		nameWidth := max(1, width-ansi.StringWidth(tail))
-		name = lipgloss.NewStyle().Width(nameWidth).Render(ansi.Truncate(name, nameWidth, "…"))
-		lines = append(lines, name+tail)
+		row += fmt.Sprintf(" %5.1f%%", pct)
+		if width >= 90 {
+			row += faint.Render(fmt.Sprintf("  %9s / %-9s", client.HumanBytes(f.BytesDone), client.HumanBytes(f.Total)))
+		}
+		name := fitPath(f.Path, max(1, width-ansi.StringWidth(row)-2))
+		if f.State == "done" {
+			name = faint.Render(name)
+		}
+		lines = append(lines, row+"  "+name)
 	}
 	if hidden := p.FilesTotal - min(rows, len(p.Files)) - p.FilesDone; hidden > 0 {
-		lines = append(lines, fmt.Sprintf("... %d more unfinished files", hidden))
+		lines = append(lines, faint.Render(fmt.Sprintf("  … %d more unfinished files", hidden)))
 	}
 	lines = lines[:min(len(lines), max(1, height-1))]
 	for i := range lines {

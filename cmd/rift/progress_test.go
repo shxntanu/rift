@@ -33,7 +33,7 @@ func TestRichDisplayFitsTerminal(t *testing.T) {
 	}
 	for _, size := range [][2]int{{120, 24}, {80, 10}, {40, 8}, {10, 2}, {1, 1}} {
 		t.Run(fmt.Sprint(size), func(t *testing.T) {
-			lines := richLines(p, size[0], size[1], newProgressModel().bar)
+			lines := richLines(p, size[0], size[1])
 			if len(lines) > max(1, size[1]-1) {
 				t.Fatalf("too many rows: %d", len(lines))
 			}
