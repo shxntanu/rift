@@ -208,6 +208,20 @@ func (f *Filter) add(spec string) error {
 	return nil
 }
 
+// HasProtect reports whether the filter contains any protect rules, which
+// require the local scan before computing RemoteScanSpecs.
+func (f *Filter) HasProtect() bool {
+	if f == nil {
+		return false
+	}
+	for i := range f.rules {
+		if f.rules[i].act == ActProtect {
+			return true
+		}
+	}
+	return false
+}
+
 // RemoteScanSpecs returns the rules the receiver should apply to its own
 // scan. A remote path can be skipped (not even listed) when the sender will
 // never transfer it and it may not be deleted: that holds for excludes, and

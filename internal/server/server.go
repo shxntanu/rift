@@ -41,6 +41,7 @@ type server struct {
 	delta                   *deltaState
 	buf                     []byte
 	cache                   *scan.Cache
+	wantCache               bool
 }
 
 type rangeFile struct {
@@ -138,7 +139,9 @@ func (s *server) handshake() error {
 	s.session = d.Str()
 	root := d.Str()
 	level := int(d.Varint())
-	wantDirect := d.U8() == 1
+	flags := d.U8()
+	wantDirect := flags&proto.HelloDirect != 0
+	s.wantCache = flags&proto.HelloCache != 0
 	if d.Err != nil {
 		return d.Err
 	}
@@ -307,10 +310,14 @@ func (s *server) scan(d *proto.Dec) error {
 	res := &scan.Result{}
 	_, err = os.Stat(s.root)
 	if err == nil {
-		if s.cache == nil {
-			s.cache = scan.NewCache(s.root)
+		if s.wantCache {
+			if s.cache == nil {
+				s.cache = scan.NewCache(s.root)
+			}
+			res, err = s.cache.Scan(s.ctx, filter)
+		} else {
+			res, err = scan.Walk(s.ctx, s.root, scan.Options{Filter: filter})
 		}
-		res, err = s.cache.Scan(s.ctx, filter)
 	} else if errors.Is(err, os.ErrNotExist) {
 		err = nil
 	}

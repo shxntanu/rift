@@ -306,11 +306,14 @@ func (s *session) hello(ctx context.Context, tc *transport.Conn, worker bool, id
 	enc.Str(s.id)
 	enc.Str(s.opt.Dst.Path)
 	enc.Varint(int64(s.opt.Compress))
+	var hflags uint8
 	if wantDirect {
-		enc.U8(1)
-	} else {
-		enc.U8(0)
+		hflags |= proto.HelloDirect
 	}
+	if s.runner != nil && !s.opt.Transport.Direct {
+		hflags |= proto.HelloCache
+	}
+	enc.U8(hflags)
 	started := time.Now()
 	// keep the raw hello buffered while switching the write
 	// half, then send the scan in the same flush without waiting for hello OK.

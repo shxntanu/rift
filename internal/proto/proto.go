@@ -74,6 +74,12 @@ const (
 	PutNew uint8 = 1 << iota // destination did not exist; write in place without temp+rename
 )
 
+// Hello flags.
+const (
+	HelloDirect uint8 = 1 << iota // request direct TCP listener
+	HelloCache                    // retain watched scan cache across sessions
+)
+
 // Delete flags.
 const (
 	DeleteRecursive uint8 = 1 << iota

@@ -343,16 +343,21 @@ func run(ctx context.Context, opt Options, runner *Runner) (*Summary, error) {
 	}()
 
 	var ls localScan
+	needLocalForRemote := filter.HasProtect()
 	ctrl, err := s.connect(ctx, false, 0, func() ([]string, error) {
-		select {
-		case ls = <-localCh:
-		case <-ctx.Done():
-			return nil, ctx.Err()
+		var entries []scan.Entry
+		if needLocalForRemote {
+			select {
+			case ls = <-localCh:
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			}
+			if ls.err != nil {
+				return nil, ls.err
+			}
+			entries = ls.res.Entries
 		}
-		if ls.err != nil {
-			return nil, ls.err
-		}
-		remoteSpecs := filter.RemoteScanSpecs(ls.res.Entries)
+		remoteSpecs := filter.RemoteScanSpecs(entries)
 		if opt.GitIgnore {
 			remoteSpecs = append([]string{"- /.git"}, remoteSpecs...)
 			remoteSpecs = append(remoteSpecs, ":- .gitignore")
@@ -417,10 +422,22 @@ func run(ctx context.Context, opt Options, runner *Runner) (*Summary, error) {
 	}
 	defer func() { _ = shutdown() }() // Successful runs collect teardown errors below.
 
+	if !needLocalForRemote {
+		select {
+		case ls = <-localCh:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+		if ls.err != nil {
+			return nil, ls.err
+		}
+	}
 	s.debugf("local scan: %d entries", len(ls.res.Entries))
-	// overlap worker handshakes with the remote scan; planning
+	// overlap worker handshakes with the remote scan on remote links; planning
 	// will retain only the connections justified by the actual transfer.
-	s.warmWorkers(ctx, &spawnWG, ls.res.Entries)
+	if opt.Dst.Host != "" {
+		s.warmWorkers(ctx, &spawnWG, ls.res.Entries)
+	}
 
 	remote, remoteWarn, err := collectScan(ctrl, s.sched.abortCh)
 	if err != nil {
