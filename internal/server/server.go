@@ -51,15 +51,17 @@ type rangeFile struct {
 }
 
 type deltaState struct {
-	id       uint64
-	abs, tmp string
-	basis    *os.File
-	out      *os.File
-	w        *bufio.Writer
-	h        *xxh3.Hasher128
-	size     int64
-	written  int64
-	err      error
+	id        uint64
+	abs, tmp  string
+	basis     *os.File
+	out       *os.File
+	w         *bufio.Writer
+	h         *xxh3.Hasher128
+	size      int64
+	basisSize int64
+	written   int64
+	cloned    bool
+	err       error
 }
 
 // Serve runs one server session over rw until the client disconnects.
@@ -664,7 +666,7 @@ func (s *server) sig(d *proto.Dec) error {
 		p := cdc.ParamsFor(fi.Size())
 		var body proto.Enc
 		count := 0
-		err = cdc.Split(bufio.NewReaderSize(f, 1<<20), p, func(_ int64, data []byte) error {
+		err = cdc.Split(f, p, func(_ int64, data []byte) error {
 			body.Uvarint(uint64(len(data)))
 			body.Hash(scan.HashBytes(data))
 			count++
@@ -711,11 +713,19 @@ func (s *server) deltaBegin(d *proto.Dec) error {
 	if ds.err != nil {
 		return nil
 	}
-	ds.out, ds.err = createFile(ds.tmp, os.O_TRUNC, 0o600)
+	if fi, err := ds.basis.Stat(); err != nil {
+		ds.err = err
+		return nil
+	} else {
+		ds.basisSize = fi.Size()
+	}
+	ds.out, ds.cloned, ds.err = openDeltaOut(ds.basis, abs, ds.tmp)
 	if ds.err != nil {
 		return nil
 	}
-	ds.w = bufio.NewWriterSize(ds.out, 1<<20)
+	if !ds.cloned {
+		ds.w = bufio.NewWriterSize(ds.out, 1<<20)
+	}
 	return nil
 }
 
@@ -732,10 +742,15 @@ func (s *server) deltaCopy(d *proto.Dec) error {
 	if s.buf == nil {
 		s.buf = make([]byte, proto.ChunkSize)
 	}
+	inPlace := ds.cloned && off == ds.written && off+n <= ds.basisSize
 	for n > 0 && ds.err == nil {
 		k := min(n, int64(len(s.buf)))
+		src := ds.basis
+		if inPlace {
+			src = ds.out
+		}
 		var r int
-		r, ds.err = ds.basis.ReadAt(s.buf[:k], off)
+		r, ds.err = src.ReadAt(s.buf[:k], off)
 		if int64(r) < k {
 			if ds.err == nil || ds.err == io.EOF {
 				ds.err = errors.New("basis file changed during transfer")
@@ -744,7 +759,13 @@ func (s *server) deltaCopy(d *proto.Dec) error {
 		}
 		ds.err = nil
 		_, _ = ds.h.Write(s.buf[:k])
-		_, ds.err = ds.w.Write(s.buf[:k])
+		if !inPlace {
+			if ds.cloned {
+				_, ds.err = ds.out.WriteAt(s.buf[:k], ds.written)
+			} else {
+				_, ds.err = ds.w.Write(s.buf[:k])
+			}
+		}
 		ds.written += k
 		off += k
 		n -= k
@@ -760,7 +781,11 @@ func (s *server) deltaData(d *proto.Dec) error {
 	}
 	if ds.err == nil {
 		_, _ = ds.h.Write(data)
-		_, ds.err = ds.w.Write(data)
+		if ds.cloned {
+			_, ds.err = ds.out.WriteAt(data, ds.written)
+		} else {
+			_, ds.err = ds.w.Write(data)
+		}
 		ds.written += int64(len(data))
 	}
 	return nil
@@ -780,7 +805,13 @@ func (s *server) deltaEnd(d *proto.Dec) error {
 	s.delta = nil
 	err := ds.err
 	if err == nil {
-		err = ds.w.Flush()
+		if ds.cloned {
+			if ds.written < ds.basisSize {
+				err = ds.out.Truncate(ds.written)
+			}
+		} else {
+			err = ds.w.Flush()
+		}
 	}
 	if err == nil {
 		if got := ds.h.Sum128(); ds.written != ds.size || got.Hi != want.Hi || got.Lo != want.Lo {

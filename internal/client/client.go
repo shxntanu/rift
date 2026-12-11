@@ -74,6 +74,8 @@ type fileTask struct {
 	id        uint64
 	e         scan.Entry
 	isNew     bool
+	basisSize int64
+	localSig  *localSig
 	remaining atomic.Int64
 	failed    atomic.Bool
 	progress  atomic.Int64 // logical bytes sent in the current attempt
@@ -120,6 +122,9 @@ type session struct {
 	debug        bool
 	progressPlan atomic.Pointer[progressPlan]
 	wireStart    int64
+
+	sigWG  sync.WaitGroup
+	sigSem chan struct{}
 }
 
 func (s *session) debugf(format string, args ...any) {
@@ -272,6 +277,7 @@ func run(ctx context.Context, opt Options, runner *Runner) (*Summary, error) {
 		files:  []*fileTask{nil},
 		start:  start,
 		debug:  os.Getenv("RIFT_DEBUG") != "",
+		sigSem: make(chan struct{}, min(max(runtime.NumCPU(), 1), 4)),
 	}
 	s.runner = runner
 	if runner != nil && !opt.Transport.Direct {
@@ -400,6 +406,7 @@ func run(ctx context.Context, opt Options, runner *Runner) (*Summary, error) {
 			stopIO()
 			cancel()
 			spawnWG.Wait()
+			s.sigWG.Wait()
 			shutdownErr = errors.Join(closeErrs...)
 			if shutdownErr == nil {
 				shutdownErr = s.sched.failed()
@@ -792,7 +799,9 @@ func (s *session) plan(ctx context.Context, ctrl *rconn, lres *scan.Result, remo
 
 	transfer := func(e scan.Entry, r *scan.Entry) {
 		if r != nil && e.Size >= opt.DeltaMin && r.Size > 0 && r.Kind == scan.KindFile && !skipDelta(e, r) {
-			p.sigs = append(p.sigs, s.newTask(e, false))
+			ft := s.newTask(e, false)
+			ft.basisSize = r.Size
+			p.sigs = append(p.sigs, ft)
 		} else {
 			p.transfers = append(p.transfers, s.newTask(e, r == nil))
 		}

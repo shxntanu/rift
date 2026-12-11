@@ -10,6 +10,7 @@ import (
 	"errors"
 	"io"
 	"math/bits"
+	"sync"
 )
 
 // Params are the chunk size bounds. Both peers must use identical params.
@@ -66,6 +67,7 @@ func cut(data []byte, p Params, ms, ml uint64) int {
 	if n > p.Max {
 		n = p.Max
 	}
+	data = data[:n]
 	normal := min(p.Avg, n)
 	var h uint64
 	i := p.Min
@@ -84,6 +86,15 @@ func cut(data []byte, p Params, ms, ml uint64) int {
 	return n
 }
 
+const defaultBufSize = 1 << 20
+
+var splitBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, defaultBufSize)
+		return &b
+	},
+}
+
 // Split reads r to EOF and calls fn for each chunk. The data slice is only
 // valid during the callback.
 func Split(r io.Reader, p Params, fn func(off int64, data []byte) error) error {
@@ -91,7 +102,15 @@ func Split(r io.Reader, p Params, fn func(off int64, data []byte) error) error {
 		return errors.New("cdc: invalid params")
 	}
 	ms, ml := masks(p.Avg)
-	buf := make([]byte, max(p.Max*4, 1<<20))
+	bufSize := max(p.Max*4, defaultBufSize)
+	var buf []byte
+	if bufSize == defaultBufSize {
+		bp := splitBufPool.Get().(*[]byte)
+		defer splitBufPool.Put(bp)
+		buf = *bp
+	} else {
+		buf = make([]byte, bufSize)
+	}
 	start, end := 0, 0
 	var off int64
 	eof := false

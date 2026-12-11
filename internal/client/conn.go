@@ -1,7 +1,6 @@
 package client
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -150,6 +149,85 @@ type signature struct {
 	params cdc.Params
 	lens   []uint32
 	hashes []proto.Hash
+}
+
+type localSig struct {
+	done   chan struct{}
+	params cdc.Params
+	size   int64
+	lens   []uint32
+	hashes []proto.Hash
+	whole  proto.Hash
+	err    error
+}
+
+func (ls *localSig) finish(err error) {
+	if ls == nil {
+		return
+	}
+	ls.err = err
+	close(ls.done)
+}
+
+func (s *session) prepareLocalSig(f *fileTask) *localSig {
+	if f.basisSize <= 0 {
+		return nil
+	}
+	ls := &localSig{
+		done:   make(chan struct{}),
+		params: cdc.ParamsFor(f.basisSize),
+	}
+	f.localSig = ls
+	return ls
+}
+
+func (s *session) runLocalSig(f *fileTask, ls *localSig) {
+	if ls == nil {
+		return
+	}
+	s.sigWG.Add(1)
+	go func() {
+		defer s.sigWG.Done()
+		select {
+		case s.sigSem <- struct{}{}:
+		case <-s.ctx.Done():
+			ls.finish(s.ctx.Err())
+			return
+		case <-s.sched.abortCh:
+			ls.finish(s.sched.failed())
+			return
+		}
+		defer func() { <-s.sigSem }()
+
+		fh, err := os.Open(s.localPath(f.e.Path))
+		if err != nil {
+			ls.finish(err)
+			return
+		}
+		defer fh.Close()
+
+		est := int(f.e.Size/int64(ls.params.Avg)) + 16
+		ls.lens = make([]uint32, 0, est)
+		ls.hashes = make([]proto.Hash, 0, est)
+		whole := xxh3.New128()
+		var size int64
+		err = cdc.Split(fh, ls.params, func(off int64, data []byte) error {
+			if s.ctx.Err() != nil {
+				return s.ctx.Err()
+			}
+			_, _ = whole.Write(data)
+			size = off + int64(len(data))
+			ls.lens = append(ls.lens, uint32(len(data)))
+			ls.hashes = append(ls.hashes, scan.HashBytes(data))
+			return nil
+		})
+		if err == nil {
+			sum := whole.Sum128()
+			ls.size = size
+			ls.whole = proto.Hash{Hi: sum.Hi, Lo: sum.Lo}
+		}
+		ls.finish(err)
+	}()
 }
 
 // connect pipelines the primary's scan behind its hello. scanSpecs waits for
@@ -675,13 +753,20 @@ func (rc *rconn) do(j *job) error {
 		return f.finishProgress(rc.send(proto.TFinalize, rc.enc.B))
 	case jobSigReq:
 		j.f.state.Store(fileChecking)
+		ls := rc.s.prepareLocalSig(j.f)
 		rc.enc.Reset()
 		rc.enc.Uvarint(j.f.id)
 		rc.enc.Str(j.f.e.Path)
 		if err := rc.send(proto.TSigReq, rc.enc.B); err != nil {
+			ls.finish(err)
 			return err
 		}
-		return rc.pc.Flush()
+		if err := rc.pc.Flush(); err != nil {
+			ls.finish(err)
+			return err
+		}
+		rc.s.runLocalSig(j.f, ls)
+		return nil
 	case jobDelta:
 		return rc.sendDelta(j.f, j.sig)
 	case jobMeta:
@@ -870,43 +955,84 @@ func (rc *rconn) sendDelta(f *fileTask, sig *signature) error {
 		boff += int64(sig.lens[i])
 	}
 
-	fh, err := rc.open(f)
-	if err != nil {
-		f.failed.Store(true)
-		s.recordErr(fmt.Sprintf("%s: %v", f.e.Path, err))
-		s.st.bytesDone.Add(f.e.Size)
-		return nil
-	}
-	if _, err := fh.Seek(0, io.SeekStart); err != nil {
-		return err
-	}
 	var ops []deltaOp
-	whole := xxh3.New128()
+	var wholeHash proto.Hash
 	var size int64
-	err = cdc.Split(bufio.NewReaderSize(fh, 1<<20), sig.params, func(off int64, data []byte) error {
-		_, _ = whole.Write(data)
-		size = off + int64(len(data))
-		n := int64(len(data))
-		if bo, ok := index[scan.HashBytes(data)]; ok {
-			if k := len(ops) - 1; k >= 0 && ops[k].copy && ops[k].off+ops[k].n == bo {
-				ops[k].n += n
-			} else {
-				ops = append(ops, deltaOp{copy: true, off: bo, n: n})
+	var fh *os.File
+	usedPrecomputed := false
+
+	if ls := f.localSig; ls != nil {
+		f.localSig = nil
+		select {
+		case <-ls.done:
+		case <-s.sched.abortCh:
+			return s.sched.failed()
+		}
+		if ls.err == nil && ls.params == sig.params {
+			usedPrecomputed = true
+			size = ls.size
+			wholeHash = ls.whole
+			var off int64
+			for i, h := range ls.hashes {
+				n := int64(ls.lens[i])
+				if bo, ok := index[h]; ok {
+					if k := len(ops) - 1; k >= 0 && ops[k].copy && ops[k].off+ops[k].n == bo {
+						ops[k].n += n
+					} else {
+						ops = append(ops, deltaOp{copy: true, off: bo, n: n})
+					}
+				} else {
+					if k := len(ops) - 1; k >= 0 && !ops[k].copy && ops[k].off+ops[k].n == off {
+						ops[k].n += n
+					} else {
+						ops = append(ops, deltaOp{off: off, n: n})
+					}
+				}
+				off += n
 			}
+		}
+	}
+
+	if !usedPrecomputed {
+		var err error
+		fh, err = rc.open(f)
+		if err != nil {
+			f.failed.Store(true)
+			s.recordErr(fmt.Sprintf("%s: %v", f.e.Path, err))
+			s.st.bytesDone.Add(f.e.Size)
 			return nil
 		}
-		if k := len(ops) - 1; k >= 0 && !ops[k].copy && ops[k].off+ops[k].n == off {
-			ops[k].n += n
-		} else {
-			ops = append(ops, deltaOp{off: off, n: n})
+		if _, err := fh.Seek(0, io.SeekStart); err != nil {
+			return err
 		}
-		return nil
-	})
-	if err != nil {
-		f.failed.Store(true)
-		s.recordErr(fmt.Sprintf("%s: %v", f.e.Path, err))
-		s.st.bytesDone.Add(f.e.Size)
-		return nil
+		whole := xxh3.New128()
+		err = cdc.Split(fh, sig.params, func(off int64, data []byte) error {
+			_, _ = whole.Write(data)
+			size = off + int64(len(data))
+			n := int64(len(data))
+			if bo, ok := index[scan.HashBytes(data)]; ok {
+				if k := len(ops) - 1; k >= 0 && ops[k].copy && ops[k].off+ops[k].n == bo {
+					ops[k].n += n
+				} else {
+					ops = append(ops, deltaOp{copy: true, off: bo, n: n})
+				}
+				return nil
+			}
+			if k := len(ops) - 1; k >= 0 && !ops[k].copy && ops[k].off+ops[k].n == off {
+				ops[k].n += n
+			} else {
+				ops = append(ops, deltaOp{off: off, n: n})
+			}
+			return nil
+		})
+		if err != nil {
+			f.failed.Store(true)
+			s.recordErr(fmt.Sprintf("%s: %v", f.e.Path, err))
+			s.st.bytesDone.Add(f.e.Size)
+			return nil
+		}
+		sum := whole.Sum128()
+		wholeHash = proto.Hash{Hi: sum.Hi, Lo: sum.Lo}
 	}
 
 	// Identical content (typically a touched file): only metadata changes.
@@ -932,6 +1058,17 @@ func (rc *rconn) sendDelta(f *fileTask, sig *signature) error {
 		f.state.Store(fileSending)
 		s.sched.push(nil, s.fullJobs(f), nil, s.fullPending(f))
 		return nil
+	}
+
+	if literal > 0 && fh == nil {
+		var err error
+		fh, err = rc.open(f)
+		if err != nil {
+			f.failed.Store(true)
+			s.recordErr(fmt.Sprintf("%s: %v", f.e.Path, err))
+			s.st.bytesDone.Add(f.e.Size)
+			return nil
+		}
 	}
 
 	f.state.Store(fileSending)
@@ -968,11 +1105,10 @@ func (rc *rconn) sendDelta(f *fileTask, sig *signature) error {
 			f.progress.Add(k)
 		}
 	}
-	sum := whole.Sum128()
 	rc.enc.Reset()
 	rc.enc.Uvarint(uint64(f.e.Mode))
 	rc.enc.Varint(f.e.Mtime)
-	rc.enc.Hash(proto.Hash{Hi: sum.Hi, Lo: sum.Lo})
+	rc.enc.Hash(wholeHash)
 	if err := rc.send(proto.TDeltaEnd, rc.enc.B); err != nil {
 		return err
 	}
