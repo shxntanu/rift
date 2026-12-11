@@ -2,7 +2,6 @@ package server
 
 import (
 	"fmt"
-	"hash/fnv"
 	"sync"
 
 	"github.com/shxntanu/rift/internal/proto"
@@ -11,9 +10,63 @@ import (
 
 const applyWorkers = 16
 
+const (
+	applySmallCap = 16 << 10
+	applyMedCap   = 256 << 10
+	applyChunkCap = proto.ChunkSize + 4096
+)
+
+var (
+	applySmallPool = sync.Pool{New: func() any { b := make([]byte, applySmallCap); return &b }}
+	applyMedPool   = sync.Pool{New: func() any { b := make([]byte, applyMedCap); return &b }}
+	applyChunkPool = sync.Pool{New: func() any { b := make([]byte, applyChunkCap); return &b }}
+)
+
+func copyApplyBuf(data []byte) ([]byte, *[]byte) {
+	n := len(data)
+	var bp *[]byte
+	switch {
+	case n <= applySmallCap:
+		bp = applySmallPool.Get().(*[]byte)
+	case n <= applyMedCap:
+		bp = applyMedPool.Get().(*[]byte)
+	case n <= applyChunkCap:
+		bp = applyChunkPool.Get().(*[]byte)
+	default:
+		return append([]byte(nil), data...), nil
+	}
+	b := (*bp)[:n]
+	copy(b, data)
+	return b, bp
+}
+
+func putApplyBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	switch cap(*bp) {
+	case applySmallCap:
+		applySmallPool.Put(bp)
+	case applyMedCap:
+		applyMedPool.Put(bp)
+	case applyChunkCap:
+		applyChunkPool.Put(bp)
+	}
+}
+
+func hashPath(s string) uint32 {
+	var h uint32 = 2166136261
+	for i := 0; i < len(s); i++ {
+		h ^= uint32(s[i])
+		h *= 16777619
+	}
+	return h
+}
+
 type applyJob struct {
-	t proto.Type
-	p []byte
+	t  proto.Type
+	p  []byte
+	bp *[]byte
 }
 
 // Fixed FIFO lanes serialize paths without per-path goroutines or locks.
@@ -28,6 +81,7 @@ type applyPool struct {
 	cond    *sync.Cond
 	bytes   int
 	count   int
+	waiting int
 	err     error
 	ranges  map[uint64]string // receive goroutine only
 }
@@ -61,11 +115,16 @@ func newApplyPool(s *server) *applyPool {
 						}
 					}
 				}
-				p.mu.Lock()
-				p.bytes -= len(j.p)
+				n := len(j.p)
+				putApplyBuf(j.bp)
 				j.p = nil
+				j.bp = nil
+				p.mu.Lock()
+				p.bytes -= n
 				p.count--
-				p.cond.Broadcast()
+				if p.waiting > 0 {
+					p.cond.Broadcast()
+				}
 				p.mu.Unlock()
 				p.wg.Done()
 			}
@@ -76,19 +135,21 @@ func newApplyPool(s *server) *applyPool {
 
 func (p *applyPool) submit(path string, t proto.Type, data []byte) error {
 	p.mu.Lock()
-	defer p.mu.Unlock()
 	for p.err == nil && (p.bytes+len(data) > 64<<20 || p.count == 256) {
+		p.waiting++
 		p.cond.Wait()
+		p.waiting--
 	}
 	if p.err != nil {
+		p.mu.Unlock()
 		return p.err
 	}
 	p.bytes += len(data)
 	p.count++
 	p.wg.Add(1)
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(path))
-	p.lanes[h.Sum32()%applyWorkers] <- applyJob{t, append([]byte(nil), data...)}
+	p.mu.Unlock()
+	buf, bp := copyApplyBuf(data)
+	p.lanes[hashPath(path)%applyWorkers] <- applyJob{t, buf, bp}
 	return nil
 }
 

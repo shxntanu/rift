@@ -87,6 +87,7 @@ type Conn struct {
 	raw     io.ReadWriteCloser
 	bw      *bufio.Writer
 	zw      *zstd.Encoder
+	zlevel  int
 	w       io.Writer
 	br      *bufio.Reader
 	zr      *zstd.Decoder
@@ -97,12 +98,75 @@ type Conn struct {
 	rbuf []byte
 }
 
+type eofReader struct{}
+
+func (eofReader) Read([]byte) (int, error) { return 0, io.EOF }
+
+var (
+	bwPool = sync.Pool{
+		New: func() any { return bufio.NewWriterSize(io.Discard, 256<<10) },
+	}
+	brPool = sync.Pool{
+		New: func() any { return bufio.NewReaderSize(eofReader{}, 256<<10) },
+	}
+	zstdEncPools [5]sync.Pool // indexed by level 1..4
+	zstdDecPool  sync.Pool
+)
+
+func getZstdEncoder(level int, w io.Writer) (*zstd.Encoder, error) {
+	if level >= 1 && level < len(zstdEncPools) {
+		if v := zstdEncPools[level].Get(); v != nil {
+			zw := v.(*zstd.Encoder)
+			zw.Reset(w)
+			return zw, nil
+		}
+	}
+	return zstd.NewWriter(w,
+		zstd.WithEncoderLevel(zstd.EncoderLevel(level)),
+		zstd.WithEncoderConcurrency(1),
+		zstd.WithWindowSize(1<<22),
+	)
+}
+
+func putZstdEncoder(level int, zw *zstd.Encoder) {
+	if level >= 1 && level < len(zstdEncPools) {
+		zw.Reset(io.Discard)
+		zstdEncPools[level].Put(zw)
+	}
+}
+
+func getZstdDecoder(r io.Reader) (*zstd.Decoder, error) {
+	if v := zstdDecPool.Get(); v != nil {
+		zr := v.(*zstd.Decoder)
+		if err := zr.Reset(r); err == nil {
+			return zr, nil
+		}
+		zr.Close()
+	}
+	return zstd.NewReader(r,
+		zstd.WithDecoderConcurrency(1),
+		zstd.WithDecoderMaxWindow(1<<26),
+	)
+}
+
+func putZstdDecoder(zr *zstd.Decoder) {
+	if err := zr.Reset(eofReader{}); err == nil {
+		zstdDecPool.Put(zr)
+	} else {
+		zr.Close()
+	}
+}
+
 // NewConn wraps raw in an uncompressed framed connection.
 func NewConn(raw io.ReadWriteCloser) *Conn {
+	bw := bwPool.Get().(*bufio.Writer)
+	bw.Reset(raw)
+	br := brPool.Get().(*bufio.Reader)
+	br.Reset(raw)
 	c := &Conn{
 		raw: raw,
-		bw:  bufio.NewWriterSize(raw, 256<<10),
-		br:  bufio.NewReaderSize(raw, 256<<10),
+		bw:  bw,
+		br:  br,
 	}
 	c.w = c.bw
 	c.r = c.br
@@ -114,15 +178,11 @@ func NewConn(raw io.ReadWriteCloser) *Conn {
 // compression boundary does not require a flush.
 // A raw hello and a compressed scan can share one flush.
 func (c *Conn) EnableWriteCompression(level int) error {
-	zw, err := zstd.NewWriter(c.bw,
-		zstd.WithEncoderLevel(zstd.EncoderLevel(level)),
-		zstd.WithEncoderConcurrency(1),
-		zstd.WithWindowSize(1<<22),
-	)
+	zw, err := getZstdEncoder(level, c.bw)
 	if err != nil {
 		return fmt.Errorf("zstd writer: %w", err)
 	}
-	c.zw, c.w = zw, zw
+	c.zw, c.zlevel, c.w = zw, level, zw
 	return nil
 }
 
@@ -130,10 +190,7 @@ func (c *Conn) EnableWriteCompression(level int) error {
 // receiving the peer's last uncompressed frame; buffered bytes are preserved.
 // Receive the raw hello reply before switching this half.
 func (c *Conn) EnableReadCompression() error {
-	zr, err := zstd.NewReader(c.br,
-		zstd.WithDecoderConcurrency(1),
-		zstd.WithDecoderMaxWindow(1<<26),
-	)
+	zr, err := getZstdDecoder(c.br)
 	if err != nil {
 		return fmt.Errorf("zstd reader: %w", err)
 	}
@@ -218,13 +275,24 @@ func (c *Conn) Recv() (Type, []byte, error) {
 // so the peer sees a clean EOF. Receiving keeps working until the peer
 // hangs up.
 func (c *Conn) CloseWrite() error {
+	c.writeMu.Lock()
+	var zerr error
 	if c.zw != nil {
-		if err := c.zw.Close(); err != nil {
-			return err
-		}
+		zerr = c.zw.Close()
+		putZstdEncoder(c.zlevel, c.zw)
+		c.zw = nil
+		c.w = c.bw
 	}
-	if err := c.bw.Flush(); err != nil {
-		return err
+	var ferr error
+	if c.bw != nil {
+		ferr = c.bw.Flush()
+	}
+	c.writeMu.Unlock()
+	if zerr != nil {
+		return zerr
+	}
+	if ferr != nil {
+		return ferr
 	}
 	if cw, ok := c.raw.(interface{ CloseWrite() error }); ok {
 		return cw.CloseWrite()
@@ -234,8 +302,26 @@ func (c *Conn) CloseWrite() error {
 
 // Close releases the connection. Recv must no longer be in use.
 func (c *Conn) Close() error {
+	c.writeMu.Lock()
+	if c.zw != nil {
+		_ = c.zw.Close()
+		putZstdEncoder(c.zlevel, c.zw)
+		c.zw = nil
+	}
+	if c.bw != nil {
+		c.bw.Reset(io.Discard)
+		bwPool.Put(c.bw)
+		c.bw = nil
+	}
+	c.writeMu.Unlock()
 	if c.zr != nil {
-		c.zr.Close()
+		putZstdDecoder(c.zr)
+		c.zr = nil
+	}
+	if c.br != nil {
+		c.br.Reset(eofReader{})
+		brPool.Put(c.br)
+		c.br = nil
 	}
 	return c.raw.Close()
 }

@@ -34,6 +34,7 @@ type rconn struct {
 	tc             *transport.Conn
 	enc            proto.Enc
 	buf            []byte
+	buf2           []byte
 
 	scanCh chan scanMsg
 	hashCh chan hashResp
@@ -359,7 +360,6 @@ func (s *session) hello(ctx context.Context, tc *transport.Conn, worker bool, id
 		s:      s,
 		pc:     pc,
 		tc:     tc,
-		buf:    make([]byte, proto.ChunkSize),
 		scanCh: make(chan scanMsg, 16),
 		hashCh: make(chan hashResp, 4),
 		syncCh: make(chan uint64, 4),
@@ -782,9 +782,15 @@ func (rc *rconn) sendRange(rt *rangeTask) error {
 		off int64
 		err error
 	}
+	if rc.buf == nil {
+		rc.buf = make([]byte, proto.ChunkSize)
+	}
+	if rc.buf2 == nil {
+		rc.buf2 = make([]byte, proto.ChunkSize)
+	}
 	free := make(chan []byte, 2)
 	free <- rc.buf
-	free <- make([]byte, proto.ChunkSize)
+	free <- rc.buf2
 	ready := make(chan chunk, 2)
 	stop := make(chan struct{})
 	done := make(chan struct{})
@@ -946,6 +952,9 @@ func (rc *rconn) sendDelta(f *fileTask, sig *signature) error {
 			}
 			f.progress.Add(op.n)
 			continue
+		}
+		if rc.buf == nil {
+			rc.buf = make([]byte, proto.ChunkSize)
 		}
 		for done := int64(0); done < op.n; {
 			k := min(op.n-done, proto.ChunkSize)

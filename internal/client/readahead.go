@@ -1,6 +1,10 @@
 package client
 
-import "sync"
+import (
+	"sync"
+
+	"github.com/shxntanu/rift/internal/proto"
+)
 
 const (
 	readers    = 24
@@ -8,9 +12,56 @@ const (
 	readSlots  = 1024
 )
 
+var smallBufClasses = [...]int{
+	4 << 10,
+	16 << 10,
+	64 << 10,
+	256 << 10,
+	proto.ChunkSize,
+}
+
+var smallBufPools [len(smallBufClasses)]sync.Pool
+
+func init() {
+	for i, sz := range smallBufClasses {
+		sz := sz
+		smallBufPools[i].New = func() any {
+			b := make([]byte, sz)
+			return &b
+		}
+	}
+}
+
+func getSmallBuf(size int64) ([]byte, *[]byte) {
+	if size == 0 {
+		return nil, nil
+	}
+	for i, sz := range smallBufClasses {
+		if int(size) <= sz {
+			bp := smallBufPools[i].Get().(*[]byte)
+			return (*bp)[:size], bp
+		}
+	}
+	return make([]byte, size), nil
+}
+
+func putSmallBuf(bp *[]byte) {
+	if bp == nil {
+		return
+	}
+	c := cap(*bp)
+	for i, sz := range smallBufClasses {
+		if c == sz {
+			smallBufPools[i].Put(bp)
+			return
+		}
+	}
+}
+
 type smallRead struct {
 	done chan struct{}
 	data []byte
+	bp   *[]byte
 	err  error
 	cost int64
 }
@@ -27,7 +78,9 @@ func (s *session) startReaders() func() {
 		wg.Go(func() {
 			for j := range q {
 				if s.sched.failed() == nil {
-					j.read.data, j.read.err = readSmall(s.localPath(j.f.e.Path), make([]byte, j.f.e.Size))
+					buf, bp := getSmallBuf(j.f.e.Size)
+					j.read.bp = bp
+					j.read.data, j.read.err = readSmall(s.localPath(j.f.e.Path), buf)
 				}
 				close(j.read.done)
 			}
@@ -80,6 +133,8 @@ func (s *scheduler) prefetchLocked() bool {
 }
 
 func (s *scheduler) releaseRead(r *smallRead) {
+	putSmallBuf(r.bp)
+	r.bp = nil
 	r.data = nil
 	s.mu.Lock()
 	s.readBytes -= r.cost

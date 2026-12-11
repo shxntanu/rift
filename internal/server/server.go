@@ -84,7 +84,6 @@ func serve(ctx context.Context, rw io.ReadWriteCloser, root, session string) err
 		boundRoot: root, boundSession: session,
 		c:      proto.NewConn(rw),
 		ranges: map[uint64]*rangeFile{},
-		buf:    make([]byte, proto.ChunkSize),
 	}
 	defer func() { _ = s.c.CloseWrite(); _ = s.c.Close() }()
 	defer func() {
@@ -729,6 +728,9 @@ func (s *server) deltaCopy(d *proto.Dec) error {
 	ds := s.delta
 	if ds == nil {
 		return errors.New("delta copy outside delta")
+	}
+	if s.buf == nil {
+		s.buf = make([]byte, proto.ChunkSize)
 	}
 	for n > 0 && ds.err == nil {
 		k := min(n, int64(len(s.buf)))
