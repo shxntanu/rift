@@ -37,11 +37,12 @@ func (s *session) startReaders() func() {
 }
 
 // prefetchLocked follows scheduler priority, and never waits for disk or space.
-func (s *scheduler) prefetchLocked() {
+func (s *scheduler) prefetchLocked() bool {
 	if s.readQ == nil || s.closed || s.err != nil {
-		return
+		return false
 	}
-	for _, q := range [][]job{s.urgent, s.big, s.small} {
+	added := false
+	for _, q := range [][]job{s.urgent, s.big} {
 		for i := range q {
 			j := &q[i]
 			if j.kind != jobPut || j.read != nil {
@@ -49,14 +50,33 @@ func (s *scheduler) prefetchLocked() {
 			}
 			cost := max(j.f.e.Size, 4096)
 			if s.readBytes+cost > readBudget || s.readCount == readSlots {
-				return
+				return added
 			}
 			j.read = &smallRead{done: make(chan struct{}), cost: cost}
 			s.readBytes += cost
 			s.readCount++
 			s.readQ <- *j // outstanding jobs, including readers, are capped at readSlots
+			added = true
 		}
 	}
+	for i := s.smallPrefetch; i < len(s.small); i++ {
+		j := &s.small[i]
+		if j.kind != jobPut || j.read != nil {
+			s.smallPrefetch = i + 1
+			continue
+		}
+		cost := max(j.f.e.Size, 4096)
+		if s.readBytes+cost > readBudget || s.readCount == readSlots {
+			return added
+		}
+		j.read = &smallRead{done: make(chan struct{}), cost: cost}
+		s.readBytes += cost
+		s.readCount++
+		s.smallPrefetch = i + 1
+		s.readQ <- *j // outstanding jobs, including readers, are capped at readSlots
+		added = true
+	}
+	return added
 }
 
 func (s *scheduler) releaseRead(r *smallRead) {
@@ -64,7 +84,8 @@ func (s *scheduler) releaseRead(r *smallRead) {
 	s.mu.Lock()
 	s.readBytes -= r.cost
 	s.readCount--
-	s.prefetchLocked()
-	s.cond.Broadcast()
+	if s.prefetchLocked() {
+		s.cond.Broadcast()
+	}
 	s.mu.Unlock()
 }

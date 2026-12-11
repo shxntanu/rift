@@ -93,24 +93,26 @@ var errClosed = errors.New("scheduler closed")
 // the largest range another worker is still sending, so the last big file is
 // finished by all connections together instead of one.
 type scheduler struct {
-	mu      sync.Mutex
-	cond    *sync.Cond
-	own     map[int][]job
-	urgent  []job
-	big     []job
-	small   []job
-	active  map[*rangeTask]struct{}
-	pending int // async results still expected (range acks, signatures)
-	workers int
-	idle    int
-	err     error
-	closed  bool
-	abortCh chan struct{}
+	mu       sync.Mutex
+	cond     *sync.Cond
+	idleCond *sync.Cond
+	own      map[int][]job
+	urgent   []job
+	big      []job
+	small    []job
+	active   map[*rangeTask]struct{}
+	pending  int // async results still expected (range acks, signatures)
+	workers  int
+	idle     int
+	err      error
+	closed   bool
+	abortCh  chan struct{}
 
-	readQ     chan job
-	readBytes int64
-	readCount int
-	steals    int
+	readQ         chan job
+	readBytes     int64
+	readCount     int
+	smallPrefetch int
+	steals        int
 }
 
 func newScheduler() *scheduler {
@@ -120,7 +122,14 @@ func newScheduler() *scheduler {
 		abortCh: make(chan struct{}),
 	}
 	s.cond = sync.NewCond(&s.mu)
+	s.idleCond = sync.NewCond(&s.mu)
 	return s
+}
+
+func (s *scheduler) maybeSignalIdleLocked() {
+	if s.idle == s.workers && s.pending == 0 && len(s.active) == 0 && s.emptyLocked() {
+		s.idleCond.Broadcast()
+	}
 }
 
 func (s *scheduler) join() bool {
@@ -136,7 +145,11 @@ func (s *scheduler) join() bool {
 func (s *scheduler) leave() {
 	s.mu.Lock()
 	s.workers--
-	s.cond.Broadcast()
+	if s.workers == 0 {
+		s.idleCond.Broadcast()
+	} else {
+		s.maybeSignalIdleLocked()
+	}
 	s.mu.Unlock()
 }
 
@@ -148,12 +161,14 @@ func (s *scheduler) abort(err error) {
 		close(s.abortCh)
 	}
 	s.cond.Broadcast()
+	s.idleCond.Broadcast()
 }
 
 func (s *scheduler) close() {
 	s.mu.Lock()
 	s.closed = true
 	s.cond.Broadcast()
+	s.idleCond.Broadcast()
 	s.mu.Unlock()
 }
 
@@ -162,7 +177,7 @@ func (s *scheduler) close() {
 func (s *scheduler) waitWorkers() {
 	s.mu.Lock()
 	for s.workers > 0 {
-		s.cond.Wait()
+		s.idleCond.Wait()
 	}
 	s.mu.Unlock()
 }
@@ -195,7 +210,10 @@ func (s *scheduler) push(urgent, big, small []job, pendingDelta int) {
 	s.small = append(s.small, small...)
 	s.pending += pendingDelta
 	s.prefetchLocked()
-	s.cond.Broadcast()
+	if len(urgent) > 0 || len(big) > 0 || len(small) > 0 {
+		s.cond.Broadcast()
+	}
+	s.maybeSignalIdleLocked()
 	s.mu.Unlock()
 }
 
@@ -209,6 +227,7 @@ func (s *scheduler) pushOwn(worker int, j job) {
 func (s *scheduler) rangeDone(rt *rangeTask) {
 	s.mu.Lock()
 	delete(s.active, rt)
+	s.maybeSignalIdleLocked()
 	s.mu.Unlock()
 }
 
@@ -257,6 +276,7 @@ func (s *scheduler) next(w int, out []job, flush func() error) ([]job, error) {
 			}
 			out = append(out, s.small[:n]...)
 			s.small = s.small[n:]
+			s.smallPrefetch = max(0, s.smallPrefetch-n)
 			return out, nil
 		}
 		if rt := s.stealLocked(); rt != nil {
@@ -275,10 +295,9 @@ func (s *scheduler) next(w int, out []job, flush func() error) ([]job, error) {
 			continue
 		}
 		s.idle++
-		s.cond.Broadcast()
+		s.maybeSignalIdleLocked()
 		s.cond.Wait()
 		s.idle--
-		flushed = false
 	}
 }
 
@@ -308,6 +327,6 @@ func (s *scheduler) waitIdle() error {
 		if s.emptyLocked() && s.pending == 0 && len(s.active) == 0 && s.idle == s.workers {
 			return nil
 		}
-		s.cond.Wait()
+		s.idleCond.Wait()
 	}
 }
