@@ -11,6 +11,8 @@ import (
 
 // config is the parsed command line.
 type config struct {
+	recursive      bool
+	preserve       bool
 	conns          int
 	compress       int
 	verbose        int
@@ -180,7 +182,33 @@ var shortOpts = map[byte]string{
 }
 
 func parseArgs(args []string) (*config, error) {
+	return parseMode(args, false)
+}
+
+// Copy has a narrow option set so sync flags such as --delete cannot leak in.
+func parseMode(args []string, cp bool) (*config, error) {
 	c := &config{conns: 32, compress: 1, deltaMin: 128 << 10, ssh: "ssh"}
+	if cp {
+		c.compress = 0
+		c.direct = true
+	}
+	lookup := func(name string) (option, bool) {
+		if cp {
+			switch name {
+			case "recursive":
+				return flag(func(c *config) { c.recursive = true }), true
+			case "preserve", "perms":
+				return flag(func(c *config) { c.preserve = true }), true
+			case "ssh":
+				return flag(func(c *config) { c.direct = false }), true
+			case "help", "version", "quiet", "verbose", "dry-run", "conns", "compress", "compress-level", "no-compress", "rsh", "direct", "rich":
+			default:
+				return option{}, false
+			}
+		}
+		o, ok := longOpts[name]
+		return o, ok
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		switch {
@@ -189,7 +217,7 @@ func parseArgs(args []string) (*config, error) {
 			i = len(args)
 		case strings.HasPrefix(a, "--"):
 			name, val, hasVal := strings.Cut(a[2:], "=")
-			o, ok := longOpts[name]
+			o, ok := lookup(name)
 			if !ok {
 				return nil, fmt.Errorf("unknown option --%s", name)
 			}
@@ -208,18 +236,27 @@ func parseArgs(args []string) (*config, error) {
 		case len(a) > 1 && a[0] == '-':
 			for j := 1; j < len(a); j++ {
 				ch := a[j]
-				if ch == 'P' {
+				if cp && ch == '3' {
+					continue // Remote copies always run through this client.
+				}
+				if !cp && ch == 'P' {
 					continue // --partial --progress: rift always shows progress on a terminal
 				}
-				if ch == 'F' {
+				if !cp && ch == 'F' {
 					c.rules = append(c.rules, ": .rsync-filter")
 					continue
 				}
 				name, ok := shortOpts[ch]
+				if cp && ch == 'C' {
+					name, ok = "compress", true
+				}
 				if !ok {
 					return nil, fmt.Errorf("unknown option -%c", ch)
 				}
-				o := longOpts[name]
+				o, allowed := lookup(name)
+				if !allowed {
+					return nil, fmt.Errorf("unknown option -%c", ch)
+				}
 				if o.kind == optArg {
 					val := a[j+1:]
 					if val == "" {

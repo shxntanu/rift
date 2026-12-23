@@ -27,6 +27,7 @@ import (
 // Options configure a sync.
 type Options struct {
 	Src       string
+	Copy      *CopyOptions // Skip receiver scans and always replace complete files.
 	Dst       transport.Endpoint
 	Conns     int
 	Compress  int // zstd level 1-4; 0 disables
@@ -93,15 +94,17 @@ type stats struct {
 }
 
 type session struct {
-	opt    Options
-	id     string
-	src    string
-	dialer *transport.Dialer
-	runner *Runner
-	ctx    context.Context
-	sched  *scheduler
-	st     stats
-	files  []*fileTask
+	opt     Options
+	id      string
+	src     string
+	copySrc copySources
+	source  bool // this session reads a remote copy source
+	dialer  *transport.Dialer
+	runner  *Runner
+	ctx     context.Context
+	sched   *scheduler
+	st      stats
+	files   []*fileTask
 
 	rtt            time.Duration
 	remoteRoot     string
@@ -144,6 +147,9 @@ func (s *session) file(id uint64) *fileTask {
 }
 
 func (s *session) localPath(rel string) string {
+	if s.opt.Copy != nil {
+		return s.copySrc.path(rel)
+	}
 	if rel == "" {
 		return s.src
 	}
@@ -249,7 +255,7 @@ func newSessionID() string {
 	return hex.EncodeToString(b[:])
 }
 
-// Run performs a sync.
+// Run performs one sync or whole-file copy.
 func Run(ctx context.Context, opt Options) (*Summary, error) {
 	return run(ctx, opt, nil)
 }
@@ -260,10 +266,20 @@ func run(ctx context.Context, opt Options, runner *Runner) (*Summary, error) {
 		opt.Log = os.Stderr
 	}
 	opt.Transport.Log = opt.Log
+	sourceTransport := opt.Transport
+	if opt.Copy != nil && opt.Dst.Host == "" {
+		opt.Transport.Direct = false
+	}
 	if opt.Conns < 1 {
 		opt.Conns = 1
 	}
-	src, dst, err := validatePaths(opt.Src, opt.Dst)
+	src, dst := opt.Src, opt.Dst
+	var err error
+	if opt.Copy == nil {
+		src, dst, err = validatePaths(src, dst)
+	} else if len(opt.Copy.Sources) == 0 || runner != nil || opt.Delete {
+		return nil, errors.New("invalid copy options")
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -319,11 +335,25 @@ func run(ctx context.Context, opt Options, runner *Runner) (*Summary, error) {
 	}
 	localCh := make(chan localScan, 1)
 	localDone := make(chan struct{})
-	defer func() { cancel(); <-localDone }()
+	defer func() {
+		cancel()
+		<-localDone
+		if s.copySrc.remote != nil {
+			s.copySrc.remote.close()
+		}
+	}()
 	go func() {
 		defer close(localDone)
 		var r localScan
-		if opt.GitIgnore {
+		if opt.Copy != nil {
+			if ep := transport.ParseEndpoint(opt.Copy.Sources[0]); ep.Host != "" {
+				sourceTransport.Log = s.opt.Log
+				s.copySrc.remote = &remoteSource{}
+				r.res, r.err = s.copySrc.scanRemote(ctx, ep, opt, sourceTransport)
+			} else {
+				r.res, r.err = s.copySrc.scan(ctx, opt.Copy, filter)
+			}
+		} else if opt.GitIgnore {
 			r.res, r.err = scan.GitList(ctx, src, filter)
 		} else {
 			if runner != nil {
@@ -343,8 +373,8 @@ func run(ctx context.Context, opt Options, runner *Runner) (*Summary, error) {
 	}()
 
 	var ls localScan
-	needLocalForRemote := filter.HasProtect()
-	ctrl, err := s.connect(ctx, false, 0, func() ([]string, error) {
+	needLocalForRemote := opt.Copy == nil && filter.HasProtect()
+	scanSpecs := func() ([]string, error) {
 		var entries []scan.Entry
 		if needLocalForRemote {
 			select {
@@ -363,7 +393,11 @@ func run(ctx context.Context, opt Options, runner *Runner) (*Summary, error) {
 			remoteSpecs = append(remoteSpecs, ":- .gitignore")
 		}
 		return remoteSpecs, nil
-	})
+	}
+	if opt.Copy != nil {
+		scanSpecs = nil
+	}
+	ctrl, err := s.connect(ctx, false, 0, scanSpecs)
 	if err != nil {
 		return nil, err
 	}
@@ -432,18 +466,27 @@ func run(ctx context.Context, opt Options, runner *Runner) (*Summary, error) {
 			return nil, ls.err
 		}
 	}
-	s.debugf("local scan: %d entries", len(ls.res.Entries))
+	if opt.Copy != nil {
+		if err := s.copySrc.resolve(ls.res, s.opt.Dst, opt.Copy.Preserve); err != nil {
+			return nil, err
+		}
+	}
+	s.debugf("source scan: %d entries", len(ls.res.Entries))
 	// overlap worker handshakes with the remote scan on remote links; planning
 	// will retain only the connections justified by the actual transfer.
 	if opt.Dst.Host != "" {
 		s.warmWorkers(ctx, &spawnWG, ls.res.Entries)
 	}
 
-	remote, remoteWarn, err := collectScan(ctrl, s.sched.abortCh)
-	if err != nil {
-		return nil, err
+	var remote []scan.Entry
+	var remoteWarn []string
+	if opt.Copy == nil {
+		remote, remoteWarn, err = collectScan(ctrl, s.sched.abortCh)
+		if err != nil {
+			return nil, err
+		}
+		s.debugf("remote scan: %d entries", len(remote))
 	}
-	s.debugf("remote scan: %d entries", len(remote))
 	for _, w := range ls.res.Warnings {
 		s.recordErr(w.Error())
 	}
@@ -455,9 +498,14 @@ func run(ctx context.Context, opt Options, runner *Runner) (*Summary, error) {
 		s.progressPlan.Store(&progressPlan{phase: "Planning"})
 	}
 
-	p, err := s.plan(ctx, ctrl, ls.res, remote, filter)
-	if err != nil {
-		return nil, err
+	var p *plan
+	if opt.Copy != nil {
+		p = s.copyPlan(ls.res.Entries)
+	} else {
+		p, err = s.plan(ctx, ctrl, ls.res, remote, filter)
+		if err != nil {
+			return nil, err
+		}
 	}
 	s.debugf("plan: %d transfers, %d deltas, %d meta, %d deletes", len(p.transfers), len(p.sigs), len(p.metas), len(p.deletes))
 
@@ -493,9 +541,8 @@ func run(ctx context.Context, opt Options, runner *Runner) (*Summary, error) {
 	if err := ctrl.sendMkdirs(p.mkdirs); err != nil {
 		return nil, err
 	}
-	// workers create missing parents themselves, so only type
-	// conflicts need a directory-creation barrier before workers start.
-	if len(p.conflicts) > 0 {
+	// Copy validates destination directories before any worker writes a child.
+	if len(p.conflicts) > 0 || (opt.Copy != nil && len(p.mkdirs) > 0) {
 		seq := s.seq.Add(1)
 		if err := ctrl.sync(seq); err != nil {
 			return nil, err

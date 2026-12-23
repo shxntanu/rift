@@ -50,7 +50,7 @@ func (e Endpoint) String() string {
 
 // Options configure how server processes are started.
 type Options struct {
-	Direct         bool              // opt-in SSH-bootstrapped encrypted TCP
+	Direct         bool              // SSH-authenticated TLS 1.3 data streams
 	SSH            string            // ssh binary
 	SSHArgs        []string          // extra args inserted before the host
 	FastCipher     bool              // prefer AES-GCM, which is hardware accelerated on most CPUs

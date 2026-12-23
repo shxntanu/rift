@@ -10,12 +10,15 @@
   <img src="https://img.shields.io/badge/Go-1.27%2B-00ADD8?logo=go&logoColor=white" alt="Go 1.27+">
 </p>
 
-rift is a blazing fast file transfer tool that moves the data over several SSH connections at
-once, splits big files across them with work stealing, and uses content-defined chunking
-for deltas. On a source tree it is **6x** times faster than rsync, and a sync
-where nothing changed finishes in a fraction of a second.
+Rift copies files and syncs directories over parallel connections. Use
+[`rift cp`](#copy-files-with-rift-cp) for a one-time transfer or `rift` to
+sync a directory and reuse data already on the destination.
 
 ```sh
+# Copy a file between two servers through this machine
+rift cp build:/artifacts/app.tar deploy:/releases/
+
+# Sync a local project and remove stale files from the destination
 rift -av --delete ./ me@server:/code/project
 ```
 
@@ -40,6 +43,69 @@ On Linux or macOS (Intel/AMD and ARM64), install the latest release without Go:
 curl -fsSL https://github.com/shxntanu/rift/releases/latest/download/install.sh | sh
 ```
 
+## Copy files with `rift cp`
+
+```sh
+# Upload one file or several files
+rift cp archive.tar me@server:/backups/
+rift cp *.log me@server:/logs/
+
+# Download a file and give it a new name
+rift cp me@server:/backups/archive.tar ./restored.tar
+
+# Copy a directory, keeping permissions and modification times
+rift cp -rp ./project me@server:/work/
+
+# Copy between local paths
+rift cp archive.tar ./backup.tar
+```
+
+### Route a copy through this machine
+
+```sh
+rift cp -3 build:/artifacts/app.tar deploy:/releases/app.tar
+```
+
+Rift connects to both hosts from the machine running the command. The `-3`
+flag is optional. The route is the same without it.
+
+```text
+build  ──▶  this machine  ──▶  deploy
+```
+
+You need SSH access to both hosts. They never need to connect to each other
+or share credentials. Rift forwards chunks through memory without saving a
+local copy. This machine can read the data and uses bandwidth on both legs.
+
+### Choose the destination
+
+Use one named remote source or one or more local sources. Multiple sources
+need distinct basenames and an existing destination directory. For a single
+source, an existing directory receives the source basename. Otherwise the
+destination names the new file or tree. A destination ending in `/` must exist.
+Use `-r` for a directory. A trailing slash on the source still copies the
+directory itself. Rift preserves symlinks as links.
+
+Copy skips the destination tree scan and always sends the full contents.
+It replaces each file by rename after writing it and leaves unrelated files
+alone. An interrupted tree copy can leave some files updated. Use the default
+sync command for repeated directory updates that can reuse existing data.
+
+### Copy options
+
+- `-p` preserves modification times and ordinary permission bits. By default,
+  Rift uses the copy time and strips group and other write access.
+- `-C` enables zstd compression. It is off by default for copies.
+- `-j N` limits parallel connections per endpoint. `-n` previews the copy.
+- `-e "ssh -p 2222"` sets the SSH command for both endpoints. Use SSH host
+  aliases if the two servers need different ports or keys.
+- `--ssh` keeps all data on SSH. By default, each remote connection tries
+  [TLS 1.3 over TCP](#direct-tcp-experimental) after SSH login and falls back
+  independently when direct setup fails.
+
+Run `rift cp --help` for all copy options or
+[benchmark a copy](#benchmark-a-copy) on your own network.
+
 ## Wasn't rsync good enough?
 
 Yes, sure. `rsync` is just good enough and it works. But when I had to sync a local git repo to my
@@ -49,8 +115,9 @@ I would just stop it and think of resuming this activity it some other day.
 
 ## Benchmarks
 
-Every benchmark run is warm: the page cache is hot, and rift uses `--persist`
-to reuse its SSH connections.
+The directory sync benchmark below used a warm page cache and `--persist`
+to reuse SSH connections. It compares Rift sync with rsync. For a comparison
+with `scp`, [benchmark a copy](#benchmark-a-copy).
 
 | Scenario   |   rsync |    rift |      |
 | ---------- | ------: | ------: | ---: |
@@ -91,7 +158,7 @@ repository.
 | Batched compression         | Packs binary frames into zstd streams and flushes batches, turning many small messages into fewer writes.                                                    |
 | Fewer round trips           | Avoids redundant barriers and server-exit waits; warm no-ops need one scan round trip, simple size-changing edits usually two.                               |
 | Ordered finishing           | Confirms file writes before deleting children then parents and restoring directory mtimes last.                                                              |
-| Optional direct TCP         | Experimental `--direct` uses SSH-bootstrapped AES-256-GCM streams to bypass SSH data overhead, with SSH fallback. [Security notes](docs/direct-security.md). |
+| Optional direct TCP         | Experimental `--direct` uses SSH-authenticated TLS 1.3 streams to bypass SSH data overhead, with SSH fallback. [Security notes](docs/direct-security.md). |
 
 ## Install
 
@@ -286,6 +353,15 @@ See [rift.go](rift.go) for all options and API contracts, and
 
 ## CLI Usage
 
+```sh
+rift cp [OPTIONS] SRC... DEST
+```
+
+[Copy mode](#copy-files-with-rift-cp) accepts local paths and remote paths
+in the form `[USER@]HOST:PATH` on either side.
+
+### Directory sync
+
 ```
 rift [OPTIONS] SRC [USER@]HOST:DEST
 rift [OPTIONS] SRC DEST
@@ -328,7 +404,7 @@ rift's own options:
 ```
 -j, --conns=N           maximum connections, 1-32 (default 32; auto-sized)
     --rich             live overall and per-file progress on a terminal
-    --direct           experimental AES-GCM TCP data path, with SSH fallback
+    --direct           experimental TLS 1.3 TCP data path, with SSH fallback
     --gitignore         send exactly what git would (see below)
     --delta-min=SIZE    smallest file to delta-transfer (default 128K)
     --no-fast-cipher    don't ask SSH for AES-GCM
@@ -373,25 +449,20 @@ and `rift watch`. Redirected output and `TERM=dumb` use plain output;
 rift --direct ./ me@server:/code/project
 ```
 
-SSH authenticates the remote and starts a server listening on an ephemeral TCP
-port. It returns the port and a fresh session secret through SSH. Data then
-travels over mutually authenticated AES-256-GCM TCP streams, bypassing the SSH
-channel window and SSH data encryption processes. The original SSH session
-stays open to own the listener; disconnecting it closes the listener and streams.
-Local destinations also support this mode for testing.
-With the persistent agent, watched local scans remain cached, but direct
-connections and their SSH bootstrap are recreated for each sync.
+Sync uses SSH by default. Use `--direct` to try the same TLS 1.3 transport
+that `rift cp` uses. SSH authenticates the host and user, starts the matching
+server, and delivers a temporary certificate and client credential. The SSH
+session owns the listener and all its TCP streams. Each transfer sets up
+fresh credentials, including when using the persistent sync agent.
 
-If the listener cannot start or the initial TCP probe fails, rift uses the
-existing SSH connection. Failed extra TCP connections try SSH instead. This
-works through SSH host aliases; destinations reachable only through ProxyJump,
-port forwarding or a firewall generally fall back. Failures after a data stream
-starts abort the sync, rather than replaying partially applied operations.
+The client resolves SSH aliases with `ssh -G`. A firewall or ProxyJump setup
+can prevent access to the temporary TCP port. If the initial connection fails,
+Rift keeps using SSH. Additional workers can also fall back individually.
+A failed transfer reports an error instead of replaying writes. Set
+`RIFT_DEBUG=1` to check whether the primary connection negotiated TLS.
 
-This is a new, opt-in cryptographic protocol. The implementation review, limits,
-and regression checks are in [the direct transport security review](docs/direct-security.md).
-It has not had an independent cryptographic audit. Keep the default SSH data
-path where that assurance is required.
+See [direct transport security](docs/direct-security.md) for trust assumptions,
+listener lifetime, and limits.
 
 ### Filters
 
@@ -419,7 +490,24 @@ Exit status is 0 on success, 23 if some files failed, and 1 on a fatal error.
 
 ## Benchmark it yourself
 
-`rift-bench` (built by `make`) runs both tools against your own data:
+Build `rift-bench` with `make`.
+
+### Benchmark a copy
+
+```sh
+rift-bench -cp -runs 3 ./archive.tar me@server
+```
+
+This compares `scp`, `rift cp --ssh`, and `rift cp` with TLS 1.3. Each run
+opens fresh connections after Rift installs the server. The benchmark rotates
+the order, verifies the copied contents outside the timed interval, and reports
+the median time for each command. If the primary TLS connection falls back to
+SSH, the benchmark stops and reports the fallback.
+
+You can also pass a directory of regular files. The benchmark rejects symlinks
+because `scp -r` follows them and Rift copies the links themselves.
+
+### Benchmark directory sync
 
 ```sh
 rift-bench ~/code/myrepo me@server -- --filter=':- .gitignore'
@@ -446,10 +534,8 @@ list.
 
 ## Limitations
 
-rift is young, and it does one direction of rsync's job.
-
-- Push only: the source must be a local directory. There's no pulling from a
-  remote, and no multiple or single-file sources.
+- Sync accepts one local directory source. Use `rift cp` for single files,
+  downloads, multiple local sources, and remote-to-remote copies.
 - No hard links, ACLs, extended attributes or ownership.
 - Linux and macOS, on both ends.
 - The wire protocol isn't stable. That only matters if you mix builds: each

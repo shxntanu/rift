@@ -1,5 +1,5 @@
-// Command rift is a fast, parallel rsync alternative for pushing a directory
-// tree to a remote host over SSH. It accepts rsync's common command line.
+// Command rift synchronizes local directories and copies files between
+// local and remote paths using SSH and optional TLS data connections.
 package main
 
 import (
@@ -33,11 +33,31 @@ var (
 	buildID string
 )
 
+const copyUsage = `Usage: rift cp [OPTIONS] SRC... [USER@HOST:]DEST
+
+Copy files or trees between local and remote paths.
+Use one remote source or one or more local sources.
+Multiple sources require an existing directory.
+
+  -3                    route remote-to-remote copies through this machine (default)
+  -r, --recursive       copy directories, preserving symlinks
+  -p, --preserve        preserve modification times and ordinary permissions
+  -C, --compress        compress data with zstd
+  -j, --conns=N         maximum parallel connections (1-32)
+  -e, --rsh=CMD         SSH command for login and deployment
+      --ssh             carry data over SSH instead of direct TLS 1.3
+      --direct          request TLS 1.3 (default for remote copies)
+  -n, --dry-run         list planned copies
+  -v, --verbose         list transferred files
+  -q, --quiet           hide progress and summary
+`
+
 const usage = `rift - fast parallel directory sync over SSH, rsync compatible
 
 Usage:
   rift [OPTIONS] SRC [USER@]HOST:DEST
   rift [OPTIONS] SRC DEST
+  rift cp [OPTIONS] SRC... [USER@HOST:]DEST  (see rift cp --help)
   rift watch [OPTIONS] SRC [USER@]HOST:DEST
   rift cleanup [-n|--dry-run] [-q|--quiet]
 
@@ -76,7 +96,7 @@ rsync options:
 rift options:
       --rich               live overall and per-file progress on a terminal
   -j, --conns=N            maximum connections (auto-sized, default 32)
-      --direct             experimental encrypted TCP data path; SSH fallback
+      --direct             experimental TLS 1.3 over TCP with SSH fallback
       --gitignore          send exactly what git sees (git ls-files); never
                            deletes ignored files or .git on the receiver
       --delta-min=SIZE     delta-transfer changed files at least SIZE (128K)
@@ -153,10 +173,15 @@ func (stdio) Close() error                { return errors.Join(os.Stdin.Close(),
 func run(args []string) int {
 	watch := len(args) > 0 && args[0] == "watch"
 	cleanup := len(args) > 0 && args[0] == "cleanup"
-	if watch || cleanup {
+	cp := len(args) > 0 && args[0] == "cp"
+	if watch || cleanup || cp {
 		args = args[1:]
 	}
-	cfg, err := parseArgs(args)
+	cfg, err := parseMode(args, cp)
+	help := usage
+	if cp {
+		help = copyUsage
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "rift:", err)
 		fmt.Fprintln(os.Stderr, "rift: see rift --help")
@@ -164,7 +189,7 @@ func run(args []string) int {
 	}
 	if cfg.help {
 		printLogo(os.Stdout)
-		fmt.Print(usage)
+		fmt.Print(help)
 		return 0
 	}
 	if cfg.version {
@@ -175,32 +200,40 @@ func run(args []string) int {
 	if cleanup {
 		return runCleanup(cfg)
 	}
-	if len(cfg.pos) != 2 {
+	if len(cfg.pos) < 2 || (!cp && len(cfg.pos) != 2) {
 		if len(cfg.pos) > 2 {
 			fmt.Fprintln(os.Stderr, "rift: multiple sources are not supported yet")
 		} else {
-			fmt.Fprint(os.Stderr, usage)
+			fmt.Fprint(os.Stderr, help)
 		}
 		return 1
 	}
 	src := cfg.pos[0]
-	if fi, err := os.Stat(src); err != nil {
-		fmt.Fprintln(os.Stderr, "rift:", err)
-		return 1
-	} else if !fi.IsDir() {
-		fmt.Fprintf(os.Stderr, "rift: %s: only directory sources are supported yet\n", src)
+	if !cp {
+		if fi, err := os.Stat(src); err != nil {
+			fmt.Fprintln(os.Stderr, "rift:", err)
+			return 1
+		} else if !fi.IsDir() {
+			fmt.Fprintf(os.Stderr, "rift: %s: only directory sources are supported yet\n", src)
+			return 1
+		}
+		if strings.Contains(src, ":") && transport.ParseEndpoint(src).Host != "" {
+			fmt.Fprintln(os.Stderr, "rift: pulling from a remote source is not supported yet")
+			return 1
+		}
+	}
+	dst := transport.ParseEndpoint(cfg.pos[len(cfg.pos)-1])
+	if strings.HasPrefix(dst.Host, "-") {
+		fmt.Fprintln(os.Stderr, "rift: invalid destination host")
 		return 1
 	}
-	if strings.Contains(src, ":") && transport.ParseEndpoint(src).Host != "" {
-		fmt.Fprintln(os.Stderr, "rift: pulling from a remote source is not supported yet")
-		return 1
-	}
-	dst := transport.ParseEndpoint(cfg.pos[1])
 	if strings.HasPrefix(dst.Path, ":") {
 		fmt.Fprintln(os.Stderr, "rift: rsync daemon (host::module) destinations are not supported")
 		return 1
 	}
-	dst.Path = destRoot(src, dst.Path)
+	if !cp {
+		dst.Path = destRoot(src, dst.Path)
+	}
 	if dst.Path == "" {
 		dst.Path = "."
 	}
@@ -210,7 +243,7 @@ func run(args []string) int {
 		fmt.Fprintln(os.Stderr, "rift:", err)
 		return 1
 	}
-	if dst.Host == "" {
+	if dst.Host == "" && !cp {
 		dst.Path, err = filepath.Abs(dst.Path)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "rift:", err)
@@ -255,6 +288,9 @@ func run(args []string) int {
 		Log: os.Stderr,
 	}
 
+	if cp {
+		opt.Copy = &client.CopyOptions{Sources: cfg.pos[:len(cfg.pos)-1], Recursive: cfg.recursive, Preserve: cfg.preserve}
+	}
 	ctx, stop := process.NotifyContext(context.Background())
 	defer stop()
 	if opt.Rich {
@@ -290,7 +326,7 @@ func run(args []string) int {
 			fmt.Fprintf(os.Stderr, "rift: ... and %d more errors\n", sum.ErrorCount-len(sum.Errors))
 		}
 		if !cfg.quiet {
-			printSummary(sum, cfg.dryRun)
+			printSummary(sum, cfg.dryRun, cp)
 		}
 		if sum.ErrorCount > 0 {
 			return 23
@@ -347,7 +383,15 @@ func run(args []string) int {
 	}
 }
 
-func printSummary(s *client.Summary, dryRun bool) {
+func printSummary(s *client.Summary, dryRun, cp bool) {
+	if cp {
+		verb := "copied"
+		if dryRun {
+			verb = "would copy"
+		}
+		fmt.Fprintf(os.Stderr, "rift: %s %d files (%s) in %s using %d connections\n", verb, s.Transferred, client.HumanBytes(s.Bytes), s.Elapsed.Round(time.Millisecond), s.Conns)
+		return
+	}
 	verb := "synced"
 	if dryRun {
 		verb = "would sync"

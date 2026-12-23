@@ -1,40 +1,42 @@
-// Package direct implements the opt-in SSH-bootstrapped AES-256-GCM data path.
-// The session secret is sent only over SSH. Each of 32 connection slots can be
-// authenticated once, with fresh challenges and separate directional keys.
+// Package direct authenticates TLS 1.3 data streams using credentials sent over SSH.
 package direct
 
 import (
-	"crypto/aes"
-	"crypto/cipher"
-	"crypto/hmac"
+	"crypto/ed25519"
 	"crypto/rand"
-	"crypto/sha256"
-	"encoding/binary"
+	"crypto/subtle"
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
-	"fmt"
 	"io"
+	"math/big"
 	"net"
 	"sync"
 	"time"
 )
 
 const (
-	Slots      = 32
-	Timeout    = 5 * time.Second
-	recordSize = 64 << 10
-	maxRecords = 1 << 32 // cap each directional key at 256 TiB
+	// Slots limits the number of connections per transfer.
+	Slots = 32
+	// Timeout bounds each connection attempt and authentication exchange.
+	Timeout = 5 * time.Second
 )
+
+// Conn carries Rift frames after both peers have authenticated.
+type Conn = tls.Conn
 
 // Offer is passed over the authenticated SSH stream, never over plain TCP.
 type Offer struct {
-	Port uint16
-	Key  [32]byte
+	Port        uint16
+	Key         [32]byte // client credential
+	Certificate []byte   // DER of the only trusted server certificate
 }
 
 // Listener lives only as long as the SSH control session that created it.
 type Listener struct {
 	Offer  Offer
 	ln     net.Listener
+	config *tls.Config
 	mu     sync.Mutex
 	used   [Slots]bool
 	active map[net.Conn]struct{}
@@ -45,11 +47,26 @@ type Listener struct {
 
 // Listen opens an ephemeral port. serve runs only after mutual authentication.
 func Listen(serve func(*Conn)) (*Listener, error) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	// Each listener has its own trust anchor. No DNS lookup or public CA is involved.
+	cert := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"rift.invalid"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(24 * time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, priv)
+	if err != nil {
+		return nil, err
+	}
 	ln, err := net.Listen("tcp", ":0")
 	if err != nil {
 		return nil, err
 	}
 	l := &Listener{ln: ln, active: make(map[net.Conn]struct{}), done: make(chan struct{})}
+	l.config = &tls.Config{MinVersion: tls.VersionTLS13, SessionTicketsDisabled: true,
+		Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}}}
+	l.Offer.Certificate = der
 	l.Offer.Port = uint16(ln.Addr().(*net.TCPAddr).Port)
 	if _, err := rand.Read(l.Offer.Key[:]); err != nil {
 		_ = ln.Close()
@@ -112,255 +129,57 @@ func (l *Listener) Close() error {
 	return nil
 }
 
-func mac(key []byte, label string, transcript []byte) []byte {
-	h := hmac.New(sha256.New, key)
-	_, _ = h.Write([]byte("rift-direct-v1/" + label + "\x00"))
-	_, _ = h.Write(transcript)
-	return h.Sum(nil)
-}
-
-func (l *Listener) authenticate(c net.Conn) (*Conn, error) {
-	if err := c.SetDeadline(time.Now().Add(Timeout)); err != nil {
+func (l *Listener) authenticate(raw net.Conn) (*Conn, error) {
+	if err := raw.SetDeadline(time.Now().Add(Timeout)); err != nil {
 		return nil, err
 	}
-	// transcript = slot || server challenge || client challenge.
-	var transcript [65]byte
-	if _, err := io.ReadFull(c, transcript[:1]); err != nil {
+	c := tls.Server(raw, l.config)
+	var auth [33]byte
+	if _, err := io.ReadFull(c, auth[:]); err != nil {
 		return nil, err
 	}
-	idx := int(transcript[0])
-	if idx >= Slots {
-		return nil, errors.New("invalid direct slot")
-	}
-	if _, err := rand.Read(transcript[1:33]); err != nil {
-		return nil, err
-	}
-	if err := writeFull(c, transcript[1:33]); err != nil {
-		return nil, err
-	}
-	var reply [64]byte
-	if _, err := io.ReadFull(c, reply[:]); err != nil {
-		return nil, err
-	}
-	copy(transcript[33:], reply[:32])
-	if !hmac.Equal(reply[32:], mac(l.Offer.Key[:], "client-proof", transcript[:])) {
+	slot := auth[0]
+	if slot >= Slots || subtle.ConstantTimeCompare(auth[1:], l.Offer.Key[:]) != 1 {
 		return nil, errors.New("direct authentication failed")
 	}
 	l.mu.Lock()
-	used := l.used[idx]
-	l.used[idx] = true
+	used := l.used[slot]
+	l.used[slot] = true
 	l.mu.Unlock()
 	if used {
 		return nil, errors.New("direct slot already used")
 	}
-	if err := writeFull(c, mac(l.Offer.Key[:], "server-proof", transcript[:])); err != nil {
+	if _, err := c.Write(auth[:1]); err != nil {
 		return nil, err
 	}
-	return newConn(c, l.Offer.Key[:], transcript[:], false)
+	return c, c.SetDeadline(time.Time{})
 }
 
-// Client authenticates one slot on a connected TCP socket. Callers must close
-// the socket on failure. The listener rejects reuse of a successfully used slot.
-func Client(c net.Conn, offer Offer, slot int) (*Conn, error) {
+// Client verifies the SSH-provided certificate before sending the slot and
+// client credential. Callers close the socket if authentication fails.
+func Client(raw net.Conn, offer Offer, slot int) (*Conn, error) {
 	if slot < 0 || slot >= Slots {
 		return nil, errors.New("invalid direct slot")
 	}
-	if err := c.SetDeadline(time.Now().Add(Timeout)); err != nil {
+	if err := raw.SetDeadline(time.Now().Add(Timeout)); err != nil {
 		return nil, err
 	}
-	var transcript [65]byte
-	transcript[0] = byte(slot)
-	if err := writeFull(c, transcript[:1]); err != nil {
-		return nil, err
-	}
-	if _, err := io.ReadFull(c, transcript[1:33]); err != nil {
-		return nil, err
-	}
-	if _, err := rand.Read(transcript[33:]); err != nil {
-		return nil, err
-	}
-	reply := append(append([]byte(nil), transcript[33:]...), mac(offer.Key[:], "client-proof", transcript[:])...)
-	if err := writeFull(c, reply); err != nil {
-		return nil, err
-	}
-	var proof [32]byte
-	if _, err := io.ReadFull(c, proof[:]); err != nil {
-		return nil, err
-	}
-	if !hmac.Equal(proof[:], mac(offer.Key[:], "server-proof", transcript[:])) {
-		return nil, errors.New("direct server authentication failed")
-	}
-	return newConn(c, offer.Key[:], transcript[:], true)
-}
-
-// Conn is an authenticated record stream. A reader and a writer may operate
-// concurrently. Empty authenticated records mark EOF; bare TCP EOF is an error.
-type Conn struct {
-	net.Conn
-	writeMu             sync.Mutex
-	r, w                cipher.AEAD
-	rseq, wseq          uint64
-	rbuf, pending, wbuf []byte
-	rdone, wdone        bool
-	rerr, werr          error
-}
-
-func newConn(c net.Conn, key, transcript []byte, client bool) (*Conn, error) {
-	aead := func(label string) (cipher.AEAD, error) {
-		block, err := aes.NewCipher(mac(key, label, transcript))
-		if err != nil {
-			return nil, err
-		}
-		return cipher.NewGCM(block)
-	}
-	c2s, err := aead("client-to-server")
+	cert, err := x509.ParseCertificate(offer.Certificate)
 	if err != nil {
 		return nil, err
 	}
-	s2c, err := aead("server-to-client")
-	if err != nil {
+	roots := x509.NewCertPool()
+	roots.AddCert(cert)
+	c := tls.Client(raw, &tls.Config{MinVersion: tls.VersionTLS13, RootCAs: roots, ServerName: "rift.invalid"})
+	if _, err := c.Write(append([]byte{byte(slot)}, offer.Key[:]...)); err != nil {
 		return nil, err
 	}
-	s := &Conn{Conn: c, r: c2s, w: s2c}
-	if client {
-		s.r, s.w = s2c, c2s
-	}
-	if err := c.SetDeadline(time.Time{}); err != nil {
+	var ack [1]byte
+	if _, err := io.ReadFull(c, ack[:]); err != nil {
 		return nil, err
 	}
-	return s, nil
-}
-
-func nonce(seq uint64) []byte {
-	var n [12]byte
-	binary.BigEndian.PutUint64(n[4:], seq)
-	return n[:]
-}
-
-func (c *Conn) Read(dst []byte) (int, error) {
-	if len(dst) == 0 {
-		return 0, nil
+	if ack[0] != byte(slot) {
+		return nil, errors.New("direct slot rejected")
 	}
-	if c.rerr != nil {
-		return 0, c.rerr
-	}
-	if len(c.pending) == 0 {
-		if c.rdone {
-			return 0, io.EOF
-		}
-		c.rerr = c.readRecord()
-		if c.rerr != nil {
-			return 0, c.rerr
-		}
-		if c.rdone {
-			return 0, io.EOF
-		}
-	}
-	n := copy(dst, c.pending)
-	c.pending = c.pending[n:]
-	return n, nil
-}
-
-func (c *Conn) readRecord() error {
-	var hdr [4]byte
-	if _, err := io.ReadFull(c.Conn, hdr[:]); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return errors.New("direct stream ended without authenticated EOF")
-		}
-		return err
-	}
-	n := int(binary.BigEndian.Uint32(hdr[:]))
-	if n < c.r.Overhead() || n > recordSize+c.r.Overhead() {
-		return errors.New("invalid direct record length")
-	}
-	if c.rseq >= maxRecords {
-		return errors.New("direct nonce exhausted")
-	}
-	if cap(c.rbuf) < n {
-		c.rbuf = make([]byte, n)
-	}
-	c.rbuf = c.rbuf[:n]
-	if _, err := io.ReadFull(c.Conn, c.rbuf); err != nil {
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return errors.New("direct stream ended without authenticated EOF")
-		}
-		return err
-	}
-	plain, err := c.r.Open(c.rbuf[:0], nonce(c.rseq), c.rbuf, hdr[:])
-	if err != nil {
-		return fmt.Errorf("direct record authentication: %w", err)
-	}
-	c.rseq++
-	c.pending = plain
-	c.rdone = len(plain) == 0
-	return nil
-}
-
-func (c *Conn) Write(src []byte) (int, error) {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.werr != nil {
-		return 0, c.werr
-	}
-	if c.wdone {
-		return 0, net.ErrClosed
-	}
-	written := 0
-	for len(src) > 0 {
-		n := min(len(src), recordSize)
-		c.werr = c.writeRecord(src[:n])
-		if c.werr != nil {
-			return written, c.werr
-		}
-		written += n
-		src = src[n:]
-	}
-	return written, nil
-}
-
-func (c *Conn) writeRecord(src []byte) error {
-	if c.wseq >= maxRecords {
-		return errors.New("direct nonce exhausted")
-	}
-	var hdr [4]byte
-	binary.BigEndian.PutUint32(hdr[:], uint32(len(src)+c.w.Overhead()))
-	c.wbuf = append(c.wbuf[:0], hdr[:]...)
-	c.wbuf = c.w.Seal(c.wbuf, nonce(c.wseq), src, hdr[:])
-	c.wseq++
-	return writeFull(c.Conn, c.wbuf)
-}
-
-// CloseWrite sends an authenticated EOF before half-closing TCP.
-func (c *Conn) CloseWrite() error {
-	c.writeMu.Lock()
-	defer c.writeMu.Unlock()
-	if c.werr != nil {
-		return c.werr
-	}
-	if c.wdone {
-		return nil
-	}
-	c.wdone = true
-	c.werr = c.writeRecord(nil)
-	if c.werr != nil {
-		return c.werr
-	}
-	if cw, ok := c.Conn.(interface{ CloseWrite() error }); ok {
-		return cw.CloseWrite()
-	}
-	return nil
-}
-
-func writeFull(w io.Writer, p []byte) error {
-	for len(p) > 0 {
-		n, err := w.Write(p)
-		if err != nil {
-			return err
-		}
-		if n == 0 {
-			return io.ErrShortWrite
-		}
-		p = p[n:]
-	}
-	return nil
+	return c, c.SetDeadline(time.Time{})
 }

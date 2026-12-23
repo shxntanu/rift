@@ -58,7 +58,10 @@ func run(ctx context.Context, cfg *config) (err error) {
 	}
 	defer os.RemoveAll(b.tmp)
 
-	rsyncVer, err := firstLine(ctx, b.rsyncBin, "--version")
+	var rsyncVer string
+	if !b.copyMode {
+		rsyncVer, err = firstLine(ctx, b.rsyncBin, "--version")
+	}
 	if err != nil {
 		return fmt.Errorf("rsync: %w", err)
 	}
@@ -101,6 +104,9 @@ func run(ctx context.Context, cfg *config) (err error) {
 		}
 	}()
 
+	if b.copyMode {
+		return b.copyBenchmark()
+	}
 	b.local = b.src
 	if b.only["touch"] || b.only["edit"] || b.only["delete"] || b.only["big-new"] || b.only["big"] {
 		fmt.Printf("copying %s to a local scratch copy...\n", b.src)
@@ -724,3 +730,77 @@ func tail(b []byte, n int) string {
 }
 
 func shq(s string) string { return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'" }
+
+// copyBenchmark measures complete commands, including authentication. The
+// helper master handles setup and verification outside the timed intervals.
+func (b *bench) copyBenchmark() error {
+	if len(b.syncArgs)+len(b.rsyncArgs)+len(b.riftArgs) > 0 {
+		return errors.New("-cp does not accept sync arguments")
+	}
+	// scp follows symlinks, which can copy unrelated data outside the tree.
+	if err := filepath.WalkDir(b.src, func(path string, e fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !e.IsDir() && !e.Type().IsRegular() {
+			return fmt.Errorf("copy benchmark requires regular files and directories: %s", path)
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	names := []string{"scp", "rift cp --ssh", "rift cp"}
+	times := make([][]time.Duration, len(names))
+	ssh := append([]string{"-o", "ControlPath=none"}, b.sshExtra()...)
+	// Install a matching server before timing the first transfer.
+	rsh := strings.Join(append([]string{b.sshProg}, ssh...), " ")
+	if out, err := process.CommandContext(b.ctx, b.riftBin, "cp", "-qnr", "--ssh", "-e", rsh, b.tmp, b.host+":"+b.remote+"/probe").CombinedOutput(); err != nil {
+		return fmt.Errorf("preparing receiver: %w: %s", err, out)
+	}
+	for run := range b.runs {
+		for i := range names {
+			k := (i + run) % len(names)
+			dst := fmt.Sprintf("%s:%s/copy%d", b.host, b.remote, k)
+			bin := b.riftBin
+			args := []string{"cp", "-qrp", "-e", rsh}
+			if k == 0 {
+				bin = "scp"
+				args = append([]string{"-qrp", "-S", b.sshProg}, ssh...)
+			} else if k == 1 {
+				args = append(args, "--ssh")
+			}
+			args = append(args, b.src, dst)
+			start := time.Now()
+			cmd := process.CommandContext(b.ctx, bin, args...)
+			if k == 2 {
+				cmd.Env = append(os.Environ(), "RIFT_DEBUG=1")
+			}
+			out, err := cmd.CombinedOutput()
+			elapsed := time.Since(start)
+			if err != nil {
+				return fmt.Errorf("%s: %w: %s", names[k], err, out)
+			}
+			if k == 2 && !bytes.Contains(out, []byte("direct TCP connected (TLS 1.3)")) {
+				return fmt.Errorf("could not benchmark TLS because Rift fell back to SSH: %s", out)
+			}
+			if k != 2 && len(out) > 0 {
+				fmt.Fprintf(os.Stderr, "%s: %s", names[k], out)
+			}
+			times[k] = append(times[k], elapsed)
+		}
+		if b.verify {
+			if _, err := b.remoteSh("cd " + shq(b.remote) + " && diff -qr copy0 copy1 && diff -qr copy0 copy2"); err != nil {
+				return fmt.Errorf("copy verification: %w", err)
+			}
+		}
+		if !b.keep || run+1 < b.runs {
+			if _, err := b.remoteSh("cd " + shq(b.remote) + " && rm -rf copy0 copy1 copy2"); err != nil {
+				return err
+			}
+		}
+	}
+	for i, name := range names {
+		fmt.Printf("%-16s %s median (%d runs)\n", name, median(times[i]).Round(time.Millisecond), b.runs)
+	}
+	return nil
+}

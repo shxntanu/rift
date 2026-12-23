@@ -1,6 +1,7 @@
 package client
 
 import (
+	"io"
 	"sync"
 
 	"github.com/shxntanu/rift/internal/proto"
@@ -80,7 +81,16 @@ func (s *session) startReaders() func() {
 				if s.sched.failed() == nil {
 					buf, bp := getSmallBuf(j.f.e.Size)
 					j.read.bp = bp
-					j.read.data, j.read.err = readSmall(s.localPath(j.f.e.Path), buf)
+					if remote := s.copySrc.remote; remote != nil {
+						_, j.read.err = remote.read(j.f.e.Path, buf, 0)
+						j.read.data = buf
+					} else {
+						j.read.data, j.read.err = readSmall(s.localPath(j.f.e.Path), buf)
+						// A short read must leave an existing destination intact.
+						if s.opt.Copy != nil && j.read.err == nil && len(j.read.data) != len(buf) {
+							j.read.err = io.ErrUnexpectedEOF
+						}
+					}
 				}
 				close(j.read.done)
 			}

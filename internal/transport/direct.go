@@ -103,4 +103,3 @@ func (c *countedTCP) Write(p []byte) (int, error) {
 	c.d.WireOut.Add(int64(n))
 	return n, err
 }
-func (c *countedTCP) CloseWrite() error { return c.Conn.(*net.TCPConn).CloseWrite() }

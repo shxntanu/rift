@@ -45,6 +45,7 @@ By default both tools reuse warm ssh connections, so the numbers compare the
 tools rather than ssh handshakes; -cold disables connection reuse for both.
 
 Examples:
+  rift-bench -cp ./archive.tar me@server
   rift-bench ~/code/myrepo me@server
   rift-bench -runs 5 -only fresh,noop,edit ~/code/myrepo server -- --filter=':- .gitignore'
 
@@ -72,6 +73,7 @@ func main() {
 }
 
 type config struct {
+	copyMode   bool
 	src, host  string
 	syncArgs   []string
 	riftArgs   []string
@@ -101,6 +103,7 @@ func parseFlags(args []string) (*config, error) {
 		fmt.Fprint(fs.Output(), usage)
 		fs.PrintDefaults()
 	}
+	fs.BoolVar(&cfg.copyMode, "cp", false, "compare fresh scp, rift cp --ssh, and rift cp transfers of a file or tree")
 	fs.StringVar(&cfg.riftBin, "rift", "", "rift binary (default: rift next to rift-bench, then $PATH)")
 	fs.StringVar(&cfg.rsyncBin, "rsync", "rsync", "rsync binary")
 	ssh := fs.String("ssh", "", `ssh command for both tools, e.g. "ssh -p 2222"`)
@@ -141,7 +144,7 @@ func parseFlags(args []string) (*config, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !fi.IsDir() {
+	if !fi.IsDir() && !cfg.copyMode {
 		return nil, fmt.Errorf("%s is not a directory", cfg.src)
 	}
 	if cfg.src, err = filepath.Abs(cfg.src); err != nil {

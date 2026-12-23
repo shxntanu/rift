@@ -18,7 +18,7 @@ import (
 )
 
 // Version is bumped whenever the wire format changes incompatibly.
-const Version = 3
+const Version = 4
 
 // Magic is written raw by the server as the very first bytes of a session.
 const Magic = "RIFT!"
@@ -35,7 +35,7 @@ type Type uint8
 // Message types. C→S are sent by the client, S→C by the server.
 const (
 	THello       Type = iota + 1 // C→S version, session, root, compression level, direct flag
-	THelloOK                     // S→C version, goos, goarch, absolute root, direct port, optional key
+	THelloOK                     // S→C version, goos, goarch, absolute root, direct port, optional key and certificate, optional copy name
 	TScan                        // C→S exclude patterns
 	TScanEntries                 // S→C batch of entries
 	TScanDone                    // S→C entry count
@@ -60,6 +60,8 @@ const (
 	TSyncAck                     // S→C barrier reply
 	TError                       // S→C error report
 	TNewSession                  // C→S session id, root; compression stays negotiated
+	TReadRange                   // C→S source path, offset and length
+	TReadData                    // S→C exact bytes for one outstanding read
 )
 
 // Error codes carried by TError.
@@ -76,8 +78,11 @@ const (
 
 // Hello flags.
 const (
-	HelloDirect uint8 = 1 << iota // request direct TCP listener
-	HelloCache                    // retain watched scan cache across sessions
+	HelloDirect   uint8 = 1 << iota // request direct TCP listener
+	HelloCache                      // retain watched scan cache across sessions
+	HelloCopy                       // resolve a copy destination on the primary connection
+	HelloSource                     // scan and read a remote source
+	HelloCopyTree                   // reject destination directory symlinks before writing children
 )
 
 // Delete flags.

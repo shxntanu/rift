@@ -42,6 +42,8 @@ type server struct {
 	buf                     []byte
 	cache                   *scan.Cache
 	wantCache               bool
+	source, copyTree        bool
+	readBuf                 []byte
 }
 
 type rangeFile struct {
@@ -70,10 +72,10 @@ func Serve(rw io.ReadWriteCloser) error { return ServeContext(context.Background
 
 // ServeContext runs a server session and closes its stream on cancellation.
 func ServeContext(ctx context.Context, rw io.ReadWriteCloser) error {
-	return serve(ctx, rw, "", "")
+	return serve(ctx, rw, "", "", false)
 }
 
-func serve(ctx context.Context, rw io.ReadWriteCloser, root, session string) error {
+func serve(ctx context.Context, rw io.ReadWriteCloser, root, session string, source bool) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	stop := context.AfterFunc(ctx, func() { _ = rw.Close() })
@@ -84,7 +86,7 @@ func serve(ctx context.Context, rw io.ReadWriteCloser, root, session string) err
 	s := &server{
 		ctx:       ctx,
 		raw:       rw,
-		boundRoot: root, boundSession: session,
+		boundRoot: root, boundSession: session, source: source,
 		c:      proto.NewConn(rw),
 		ranges: map[uint64]*rangeFile{},
 	}
@@ -112,6 +114,9 @@ func serve(ctx context.Context, rw io.ReadWriteCloser, root, session string) err
 				return pool.drain()
 			}
 			return err
+		}
+		if s.source && t != proto.TReadRange && t != proto.TScan && t != proto.TSync {
+			return errors.New("unexpected operation on read-only source")
 		}
 		if err := pool.handle(s, t, p); err != nil {
 			_ = pool.drain()
@@ -141,6 +146,8 @@ func (s *server) handshake() error {
 	level := int(d.Varint())
 	flags := d.U8()
 	wantDirect := flags&proto.HelloDirect != 0
+	source := flags&proto.HelloSource != 0
+	s.copyTree = flags&proto.HelloCopyTree != 0
 	s.wantCache = flags&proto.HelloCache != 0
 	if d.Err != nil {
 		return d.Err
@@ -157,11 +164,34 @@ func (s *server) handshake() error {
 	if ver != proto.Version {
 		return fail(fmt.Errorf("protocol mismatch: client v%d, server v%d", ver, proto.Version))
 	}
+	if s.boundRoot != "" && s.source != source {
+		return fail(errors.New("direct connection changed source role"))
+	}
+	s.source = source
 	if s.boundRoot != "" && wantDirect {
 		return fail(errors.New("direct session cannot open a listener"))
 	}
 	if err := s.setSession(s.session, root); err != nil {
 		return fail(err)
+	}
+	var name string
+	if flags&proto.HelloCopy != 0 {
+		if s.boundRoot != "" {
+			return fail(errors.New("direct connection cannot change copy root"))
+		}
+		// A directory accepts source basenames. For a new path or an existing
+		// file the client must write exactly the requested name in its parent.
+		info, err := os.Stat(s.root)
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fail(err)
+		}
+		if err != nil || !info.IsDir() {
+			if strings.HasSuffix(root, "/") {
+				return fail(fmt.Errorf("%s: expected a directory", root))
+			}
+			name = filepath.Base(s.root)
+			s.root = filepath.Dir(s.root)
+		}
 	}
 	abs := s.root
 
@@ -173,7 +203,7 @@ func (s *server) handshake() error {
 	if wantDirect {
 		// Only the SSH-authorized root and session are valid on this listener.
 		root, session := s.root, s.session
-		listener, listenErr := direct.Listen(func(c *direct.Conn) { _ = serve(s.ctx, c, root, session) })
+		listener, listenErr := direct.Listen(func(c *direct.Conn) { _ = serve(s.ctx, c, root, session, source) })
 		if listenErr == nil {
 			s.listener = listener
 		} // A blocked listener falls back to SSH.
@@ -181,8 +211,12 @@ func (s *server) handshake() error {
 	if s.listener != nil {
 		s.enc.Uvarint(uint64(s.listener.Offer.Port))
 		s.enc.Bytes(s.listener.Offer.Key[:])
+		s.enc.Bytes(s.listener.Offer.Certificate)
 	} else {
 		s.enc.Uvarint(0)
+	}
+	if flags&proto.HelloCopy != 0 {
+		s.enc.Str(name)
 	}
 	if err := s.c.Send(proto.THelloOK, s.enc.B); err != nil {
 		return err
@@ -211,6 +245,8 @@ func (s *server) handle(t proto.Type, p []byte) error {
 			return err
 		}
 		return nil
+	case proto.TReadRange:
+		return s.readRange(&d)
 	case proto.TScan:
 		return s.scan(&d)
 	case proto.THashReq:
@@ -308,8 +344,23 @@ func (s *server) scan(d *proto.Dec) error {
 		return err
 	}
 	res := &scan.Result{}
-	_, err = os.Stat(s.root)
-	if err == nil {
+	if s.source {
+		entry, ok, err := scan.Lstat(s.root, "")
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return fmt.Errorf("unsupported source: %s", s.root)
+		}
+		if entry.Kind == scan.KindDir {
+			res, err = scan.Walk(s.ctx, s.root, scan.Options{Filter: filter})
+			if err != nil {
+				return err
+			}
+		} else {
+			res.Entries = []scan.Entry{entry}
+		}
+	} else if _, err = os.Stat(s.root); err == nil {
 		if s.wantCache {
 			if s.cache == nil {
 				s.cache = scan.NewCache(s.root)
@@ -425,7 +476,17 @@ func (s *server) mkdirs(d *proto.Dec) error {
 		if err != nil {
 			return err
 		}
+		// Copy sends parents first and waits for this batch before dispatching
+		// writes. Never follow a pre-existing link into an unrelated directory.
+		if s.copyTree {
+			if info, err := os.Lstat(abs); err == nil && !info.IsDir() {
+				return fmt.Errorf("%s: expected a directory", abs)
+			}
+		}
 		if err := mkdirAll(abs, scan.FileMode(mode)|0o700); err != nil {
+			if s.copyTree {
+				return err
+			}
 			if err := s.sendErr(0, proto.CodeGeneric, err); err != nil {
 				return err
 			}
@@ -972,4 +1033,33 @@ func (s *server) setSession(session, root string) error {
 	s.root = abs
 	s.session = session
 	return nil
+}
+
+// readRange serves one bounded request. An incomplete read fails the stream
+// before the receiver can commit a truncated file.
+func (s *server) readRange(d *proto.Dec) error {
+	rel, off, n := d.Str(), d.Uvarint(), d.Uvarint()
+	if !s.source || d.Err != nil || n > proto.ChunkSize || int64(off) < 0 {
+		return errors.New("invalid source range")
+	}
+	abs, err := s.abs(rel)
+	if err != nil {
+		return err
+	}
+	f, err := os.Open(abs)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	if s.readBuf == nil {
+		s.readBuf = make([]byte, proto.ChunkSize)
+	}
+	buf := s.readBuf[:n]
+	if _, err = f.ReadAt(buf, int64(off)); err != nil {
+		return fmt.Errorf("reading %s: %w", rel, err)
+	}
+	if err = s.c.Send(proto.TReadData, buf); err != nil {
+		return err
+	}
+	return s.c.Flush()
 }

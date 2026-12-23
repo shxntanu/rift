@@ -195,3 +195,96 @@ func compareTrees(t *testing.T, src, dst string) {
 		t.Fatalf("extra receiver entries: %d != %d", got, count)
 	}
 }
+
+// TestCopyRoutes exercises path resolution, truncated or misdirected writes,
+// and independent transport negotiation on both sides of a relay.
+func TestCopyRoutes(t *testing.T) {
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "rift")
+	if out, err := exec.Command("go", "build", "-race", "-o", bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %v\n%s", err, out)
+	}
+	// Each host runs its own server. The blocked alias cannot resolve a direct
+	// address, so its original process must also handle the file data.
+	ssh := filepath.Join(dir, "ssh")
+	if err := os.WriteFile(ssh, []byte(`#!/bin/sh
+if [ "$1" = -G ]; then
+  case "$*" in *blocked*) exit 1;; esac
+  echo hostname 127.0.0.1
+  exit
+fi
+exec "$RIFT_BIN" serve
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	run := func(success bool, args ...string) string {
+		t.Helper()
+		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, bin, append([]string{"cp", "-e", ssh}, args...)...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(), "RIFT_DEBUG=1", "RIFT_BIN="+bin, "GORACE=atexit_sleep_ms=0")
+		out, err := cmd.CombinedOutput()
+		if (err == nil) != success || ctx.Err() != nil || bytes.Contains(out, []byte("WARNING: DATA RACE")) {
+			t.Fatalf("cp %v: %v\n%s", args, err, out)
+		}
+		return string(out)
+	}
+	write := func(name string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, name := range []string{"tree", "out", "outside"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	big := bytes.Repeat([]byte("large range test"), 600001)
+	write("tree/big", big)
+	write("tree/small", []byte("new"))
+	write("extra", []byte("two"))
+	if err := os.Symlink("small", filepath.Join(dir, "tree/link")); err != nil {
+		t.Fatal(err)
+	}
+	out := run(true, "-3rpC", "left:tree", "right:renamed")
+	if strings.Count(out, "direct TCP connected (TLS 1.3)") != 2 {
+		t.Fatal(out)
+	}
+	compareTrees(t, filepath.Join(dir, "tree"), filepath.Join(dir, "renamed"))
+	out = run(true, "left:tree/big", "blocked:out")
+	if !strings.Contains(out, "using SSH") || strings.Count(out, "direct TCP connected") != 1 {
+		t.Fatal(out)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "out/big")); err != nil || !bytes.Equal(got, big) {
+		t.Fatal("relay corrupted file", err)
+	}
+	write("existing", []byte("old"))
+	if err := os.Link(filepath.Join(dir, "existing"), filepath.Join(dir, "retained")); err != nil {
+		t.Fatal(err)
+	}
+	run(true, "--ssh", "left:tree/small", "existing")
+	run(true, "tree/small", "extra", "out")
+	for name, want := range map[string]string{"existing": "new", "retained": "old", "out/small": "new", "out/extra": "two"} {
+		if got, err := os.ReadFile(filepath.Join(dir, name)); err != nil || string(got) != want {
+			t.Errorf("%s: %q, %v", name, got, err)
+		}
+	}
+	run(true, "-n", "tree/small", "dry")
+	run(false, "tree", "out")
+	run(false, "-r", "tree", "tree/sub")
+	run(false, "--delete", "extra", "out")
+	run(false, "left:missing", "right:dry")
+	run(false, "tree/small", "extra", "dry")
+	if _, err := os.Stat(filepath.Join(dir, "dry")); !os.IsNotExist(err) {
+		t.Fatal("unexpected write", err)
+	}
+	if err := os.Symlink("../outside", filepath.Join(dir, "out/tree")); err != nil {
+		t.Fatal(err)
+	}
+	run(false, "-r", "left:tree", "out")
+	if files, err := os.ReadDir(filepath.Join(dir, "outside")); err != nil || len(files) != 0 {
+		t.Fatal("followed destination symlink", err)
+	}
+}

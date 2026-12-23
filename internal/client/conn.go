@@ -35,11 +35,12 @@ type rconn struct {
 	buf            []byte
 	buf2           []byte
 
-	scanCh chan scanMsg
-	hashCh chan hashResp
-	syncCh chan uint64
-	dead   chan struct{}
-	rerr   error
+	readData chan []byte
+	scanCh   chan scanMsg
+	hashCh   chan hashResp
+	syncCh   chan uint64
+	dead     chan struct{}
+	rerr     error
 
 	optional  atomic.Bool
 	closing   atomic.Bool
@@ -307,6 +308,18 @@ func (s *session) hello(ctx context.Context, tc *transport.Conn, worker bool, id
 	enc.Str(s.opt.Dst.Path)
 	enc.Varint(int64(s.opt.Compress))
 	var hflags uint8
+	if s.source {
+		hflags |= proto.HelloSource
+	}
+	if s.opt.Copy != nil {
+		hflags |= proto.HelloCopyTree
+	}
+	// Only the initial control connection resolves the destination. All workers
+	// receive its absolute directory, including after a successful TLS upgrade.
+	resolveCopy := s.opt.Copy != nil && id == 0 && s.remoteRoot == ""
+	if resolveCopy {
+		hflags |= proto.HelloCopy
+	}
 	if wantDirect {
 		hflags |= proto.HelloDirect
 	}
@@ -390,6 +403,11 @@ func (s *session) hello(ctx context.Context, tc *transport.Conn, worker bool, id
 		}
 		offer.Port = uint16(port)
 		copy(offer.Key[:], key)
+		offer.Certificate = append([]byte(nil), d.BytesRef()...)
+	}
+	if resolveCopy {
+		s.copySrc.name = d.Str()
+		s.opt.Dst.Path = root
 	}
 	if d.Err != nil {
 		_ = tc.Close()
@@ -400,10 +418,13 @@ func (s *session) hello(ctx context.Context, tc *transport.Conn, worker bool, id
 		s.remoteRoot = root
 		s.remotePlatform = goos + "/" + goarch
 	}
+	if wantDirect && offer.Port == 0 {
+		s.debugf("direct listener unavailable; using SSH")
+	}
 	if wantDirect && offer.Port != 0 {
 		data, directErr := s.dialer.UseDirect(ctx, tc, offer)
 		if directErr == nil {
-			s.debugf("direct TCP connected")
+			s.debugf("direct TCP connected (TLS 1.3)")
 			// Use the SSH-resolved absolute path for the bound direct session.
 			s.opt.Dst.Path = root
 			return s.hello(ctx, data, worker, id, false, specs, scanRequested)
@@ -447,6 +468,9 @@ func (s *session) hello(ctx context.Context, tc *transport.Conn, worker bool, id
 		dead:   make(chan struct{}),
 		stop:   make(chan struct{}),
 	}
+	if s.source {
+		rc.readData = make(chan []byte, 1)
+	}
 	rc.optional.Store(worker)
 	if scanRequested {
 		rc.recordScan()
@@ -489,6 +513,17 @@ func (rc *rconn) close() error {
 				return
 			}
 		}
+		// TLS can return EOF at a record boundary without close_notify.
+		// Require an explicit ack for the final batch before closing a direct session.
+		if rc.s.opt.Transport.Direct && rc.unconfirmed() && rc.s.ctx.Err() == nil && rc.s.sched.failed() == nil {
+			rc.startRead()
+			seq := rc.s.seq.Add(1)
+			if err := rc.sync(seq); err != nil {
+				rc.closeErr = err
+			} else {
+				rc.closeErr = rc.waitSync(seq, rc.s.sched.abortCh)
+			}
+		}
 		pending := rc.unconfirmed()
 		rc.closing.Store(true)
 		if !pending {
@@ -505,7 +540,7 @@ func (rc *rconn) close() error {
 			// reap before returning: the foreground client may exit next.
 			_ = rc.tc.CloseRead()
 			<-rc.dead
-			rc.closeErr = rc.rerr
+			rc.closeErr = errors.Join(rc.closeErr, rc.rerr)
 			_ = rc.pc.Close()
 			return
 		}
@@ -569,9 +604,24 @@ func (rc *rconn) readLoop() {
 func (rc *rconn) dispatch(t proto.Type, p []byte) error {
 	d := proto.Dec{B: p}
 	s := rc.s
+	if s.source && t != proto.TReadData && t != proto.TScanEntries && t != proto.TScanDone && t != proto.TError && t != proto.TSyncAck {
+		return fmt.Errorf("unexpected source message %d", t)
+	}
 	switch t {
+	case proto.TReadData:
+		if !s.source || len(p) > proto.ChunkSize {
+			return errors.New("unexpected read response")
+		}
+		select {
+		case rc.readData <- append([]byte(nil), p...):
+		default:
+			return errors.New("unsolicited read response")
+		}
 	case proto.TScanEntries:
 		n := int(d.Uvarint())
+		if n < 0 || n > len(p) {
+			return errors.New("invalid scan batch length")
+		}
 		entries := make([]scan.Entry, 0, n)
 		for range n {
 			entries = append(entries, scan.DecodeEntry(&d))
@@ -847,7 +897,11 @@ func (rc *rconn) sendRange(rt *rangeTask) error {
 	s := rc.s
 	f := rt.f
 	defer s.sched.rangeDone(rt)
-	fh, err := rc.open(f)
+	var fh *os.File
+	var err error
+	if s.copySrc.remote == nil {
+		fh, err = rc.open(f)
+	}
 	if err != nil {
 		f.failed.Store(true)
 		s.recordErr(fmt.Sprintf("%s: %v", f.e.Path, err))
@@ -897,7 +951,13 @@ func (rc *rconn) sendRange(rt *rangeTask) error {
 				return
 			}
 			buf = buf[:n]
-			k, err := fh.ReadAt(buf, off)
+			var k int
+			var err error
+			if remote := s.copySrc.remote; remote != nil {
+				k, err = remote.read(f.e.Path, buf, off)
+			} else {
+				k, err = fh.ReadAt(buf, off)
+			}
 			if int64(k) < n {
 				clear(buf[k:])
 				if err == nil || errors.Is(err, io.EOF) {
@@ -915,6 +975,9 @@ func (rc *rconn) sendRange(rt *rangeTask) error {
 	for ch := range ready {
 		if ch.off == 0 {
 			s.logf(">f %s", f.e.Path)
+		}
+		if ch.err != nil && s.copySrc.remote != nil {
+			return ch.err
 		}
 		if ch.err != nil && !f.failed.Swap(true) {
 			s.recordErr(fmt.Sprintf("%s: %v", f.e.Path, ch.err))

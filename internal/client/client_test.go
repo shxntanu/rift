@@ -188,10 +188,10 @@ func assertSameTree(t *testing.T, src, dst string) {
 
 func TestSkipDelta(t *testing.T) {
 	for _, tc := range []struct {
-		name         string
-		path         string
+		name          string
+		path          string
 		local, remote int64
-		want         bool
+		want          bool
 	}{
 		{"git-midx", ".git/objects/pack/multi-pack-index", 10 << 20, 10 << 20, true},
 		{"bare-midx", "objects/pack/multi-pack-index", 10 << 20, 10 << 20, true},
@@ -353,5 +353,24 @@ func TestLargeBinarySkipDeltaAndFallback(t *testing.T) {
 	}
 	if sum := run(); sum.Matched < 10<<20 || sum.Literal > 1<<20 || sum.Transferred != 1 {
 		t.Fatalf("high-reuse delta: got %+v", sum)
+	}
+}
+
+// A remote host controls the manifest. Reject ambiguous paths and any child
+// that would write through a symlink before creating destination entries.
+func TestRemoteCopyManifest(t *testing.T) {
+	root := scan.Entry{Kind: scan.KindDir}
+	link := scan.Entry{Path: "link", Kind: scan.KindSymlink, Link: "../elsewhere"}
+	for _, entries := range [][]scan.Entry{
+		{root, {Kind: scan.KindFile, Path: "../escape"}},
+		{root, {Kind: scan.KindFile, Path: "/absolute"}},
+		{root, link, link},
+		{root, link, {Kind: scan.KindFile, Path: "link/child"}},
+		{root, {Kind: scan.KindFile, Path: "missing/child"}},
+		{root, {Kind: scan.KindFile, Path: "negative", Size: -1}},
+	} {
+		if err := validateSource(entries, true); err == nil {
+			t.Errorf("accepted unsafe entries: %+v", entries)
+		}
 	}
 }
